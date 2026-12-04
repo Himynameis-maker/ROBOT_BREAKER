@@ -47,6 +47,28 @@
     return wc < EDGE_SAFE_COLS || wc >= cols - EDGE_SAFE_COLS;
   };
 
+  function resolvePillarFallPayload(aboveTile) {
+    if (typeof G.getPillarFallPayload === "function") {
+      return G.getPillarFallPayload(aboveTile);
+    }
+    if (aboveTile === TILE.EMPTY ||
+        aboveTile === TILE.LADDER ||
+        aboveTile === TILE.BREAK_LADDER ||
+        aboveTile === TILE.SAND_LADDER ||
+        aboveTile === TILE.KEY ||
+        aboveTile === TILE.SHOE_POD ||
+        aboveTile === TILE.DRUM ||
+        aboveTile === TILE.BOMB ||
+        aboveTile === TILE.TIMED_BOMB ||
+        aboveTile === TILE.WALL_1 ||
+        aboveTile === TILE.WALL_2 || aboveTile === 0x91 ||
+        aboveTile === TILE.WALL_3 || aboveTile === 0xa2 || aboveTile === 0xa1) {
+      return aboveTile;
+    }
+    if (aboveTile >= 0x10 && aboveTile <= 0x5f) return TILE.EMPTY;
+    return null;
+  }
+
   const AI_CONFIG_STORAGE_KEY = "breaker_ai_stage_config_v1";
 
   const MODEL_PRESETS = [
@@ -392,11 +414,20 @@
   function validateStageData(data) {
     const cols = data.cols;
     const rows = data.rows;
-    const grid = Array.from({ length: rows }, () => new Uint8Array(cols));
+    const baseGrid = Array.from({ length: rows }, () => new Uint8Array(cols));
+    const simGrid = Array.from({ length: rows }, () => new Uint8Array(cols));
+    const baseOriginGrid = Array.from({ length: rows }, (_, r) =>
+      Array.from({ length: cols }, (__, c) => r + "," + c)
+    );
+    const originGrid = Array.from({ length: rows }, (_, r) =>
+      Array.from({ length: cols }, (__, c) => r + "," + c)
+    );
+
     for (let i = 0; i < data.tiles.length; i++) {
       const t = data.tiles[i];
       if (t.row >= 0 && t.row < rows && t.col >= 0 && t.col < cols) {
-        grid[t.row][t.col] = t.tile;
+        baseGrid[t.row][t.col] = t.tile;
+        simGrid[t.row][t.col] = t.tile;
       }
     }
 
@@ -408,7 +439,7 @@
 
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
-        const t = grid[r][c];
+        const t = baseGrid[r][c];
         if (isClearTargetTile(t)) clearTargets += 1;
         if (t === TILE.KEY) totalKeys += 1;
         if (t === TILE.SHOE_POD) shoePods += 1;
@@ -419,8 +450,9 @@
     if (totalKeys > 0 && shoePods === 0) warnings.push("鍵(K)がありますが空飛ぶ靴筒(F)がありません");
 
     const isClimbable = (t) => t === TILE.LADDER || t === TILE.BREAK_LADDER;
+    const stateKey = (st) => (st.r * cols + st.c) * 2 + (st.onDrum ? 1 : 0);
 
-    function settle(r, c) {
+    function settle(g, r, c) {
       const seen = new Set();
       let curR = r;
       while (true) {
@@ -428,8 +460,8 @@
         if (seen.has(key)) return { r: curR, c, onDrum: false };
         seen.add(key);
         if (curR >= rows - 1) return { r: rows - 1, c, onDrum: false };
-        const t = grid[curR][c];
-        const below = grid[curR + 1][c];
+        const t = g[curR][c];
+        const below = g[curR + 1][c];
         const isHoleLike = (t === TILE.HOLE) || (t === TILE.SAND_LADDER && below === TILE.SAND_LADDER);
         if (!isHoleLike) return { r: curR, c, onDrum: false };
         if (below === TILE.DRUM) return { r: curR, c, onDrum: true };
@@ -437,13 +469,10 @@
       }
     }
 
-    function computeReach(startR, startC, hasShoes) {
-      const start = settle(startR, startC);
+    function computeReach(g, seeds, hasShoes) {
       const visited = new Set();
-      const cells = [start];
-      const queue = [start];
-      const stateKey = (st) => (st.r * cols + st.c) * 2 + (st.onDrum ? 1 : 0);
-      visited.add(stateKey(start));
+      const cells = [];
+      const queue = [];
 
       const pushState = (st) => {
         const k = stateKey(st);
@@ -454,13 +483,19 @@
         }
       };
 
+      for (let i = 0; i < seeds.length; i++) {
+        const seed = seeds[i];
+        if (g[seed.r][seed.c] === TILE.DRUM) continue;
+        pushState(settle(g, seed.r, seed.c));
+      }
+
       while (queue.length > 0) {
         const cur = queue.shift();
         const r = cur.r;
         const c = cur.c;
         const drum = cur.onDrum;
-        const t = grid[r][c];
-        const below = r < rows - 1 ? grid[r + 1][c] : TILE.EMPTY;
+        const t = g[r][c];
+        const below = r < rows - 1 ? g[r + 1][c] : TILE.EMPTY;
 
         const dcs = [-1, 1];
         for (let di = 0; di < dcs.length; di++) {
@@ -468,11 +503,11 @@
           if (hasShoes && !drum) {
             let nc = (c + dc + cols) % cols;
             for (let steps = 0; steps < cols; steps++) {
-              const nt = grid[r][nc];
-              const nb = r < rows - 1 ? grid[r + 1][nc] : TILE.EMPTY;
+              const nt = g[r][nc];
+              const nb = r < rows - 1 ? g[r + 1][nc] : TILE.EMPTY;
               if (nt === TILE.DRUM) break;
               const isContSand = (nt === TILE.SAND_LADDER && nb === TILE.SAND_LADDER);
-              pushState(settle(r, nc));
+              pushState(settle(g, r, nc));
               if (nt !== TILE.HOLE && !isContSand) break;
               nc = (nc + dc + cols) % cols;
             }
@@ -480,134 +515,165 @@
           }
 
           const nc = (c + dc + cols) % cols;
-          const nt = grid[r][nc];
+          const nt = g[r][nc];
           if (nt === TILE.DRUM) continue;
 
           if (drum) {
-            const nb = r < rows - 1 ? grid[r + 1][nc] : TILE.EMPTY;
+            const nb = r < rows - 1 ? g[r + 1][nc] : TILE.EMPTY;
             const isContLad = isLadderTile(nt) && r < rows - 1 && isSameLadderType(nt, nb);
             if (nt === TILE.HOLE || isContLad) {
               if (isContLad) {
                 let dr = r + 1;
-                while (dr < rows - 1 && isSameLadderType(grid[dr][nc], grid[dr + 1][nc])) dr += 1;
-                pushState(settle(dr, nc));
+                while (dr < rows - 1 && isSameLadderType(g[dr][nc], g[dr + 1][nc])) dr += 1;
+                pushState(settle(g, dr, nc));
               } else {
-                pushState(settle(r, nc));
+                pushState(settle(g, r, nc));
               }
             }
           } else {
-            pushState(settle(r, nc));
+            pushState(settle(g, r, nc));
           }
         }
 
         if (!drum && isClimbable(t) && r > 0) {
-          const above = grid[r - 1][c];
-          if (above !== TILE.DRUM && above !== TILE.HOLE) pushState(settle(r - 1, c));
+          const above = g[r - 1][c];
+          if (above !== TILE.DRUM && above !== TILE.HOLE) pushState(settle(g, r - 1, c));
         }
         if (!drum && r < rows - 1 && isClimbable(below)) {
-          pushState(settle(r + 1, c));
+          pushState(settle(g, r + 1, c));
         }
       }
       return cells;
     }
 
-    const cellId = (r, c) => r + "," + c;
     let hasShoes = false;
     const collectedKeys = new Set();
     const destroyed = new Set();
     const triggeredBombs = new Set();
     const triggeredPillars = new Set();
-    let finalReachCells = [];
+    const accumStates = new Map();
 
-    for (let pass = 0; pass < 6; pass++) {
-      finalReachCells = computeReach(data.player.row, data.player.col, hasShoes);
+    function inspectReach(g, oGrid, cells) {
       let changed = false;
+      for (let i = 0; i < cells.length; i++) {
+        const { r, c } = cells[i];
+        const t = g[r][c];
+        const orig = oGrid[r][c];
 
-      for (let i = 0; i < finalReachCells.length; i++) {
-        const { r, c } = finalReachCells[i];
-        const t = grid[r][c];
-        const k = cellId(r, c);
-
-        if (t === TILE.KEY && !collectedKeys.has(k)) {
-          collectedKeys.add(k);
+        if (t === TILE.KEY && !collectedKeys.has(orig)) {
+          collectedKeys.add(orig);
           changed = true;
         }
         if (isClearTargetTile(t)) {
           if (t === TILE.BREAK_LADDER) {
-            const isContBelow = r < rows - 1 && grid[r + 1][c] === TILE.BREAK_LADDER;
+            const isContBelow = r < rows - 1 && g[r + 1][c] === TILE.BREAK_LADDER;
             if (!isContBelow) {
               let ur = r;
-              while (ur >= 0 && grid[ur][c] === TILE.BREAK_LADDER) {
-                destroyed.add(cellId(ur, c));
+              while (ur >= 0 && g[ur][c] === TILE.BREAK_LADDER) {
+                destroyed.add(oGrid[ur][c]);
                 ur -= 1;
               }
             }
           } else {
-            destroyed.add(k);
+            destroyed.add(orig);
           }
         }
-        if (t === TILE.BOMB && !triggeredBombs.has(k)) {
-          triggeredBombs.add(k);
-          changed = true;
-          const dirs = [-1, 1];
-          for (let di = 0; di < dirs.length; di++) {
-            const dc = dirs[di];
-            let cur = (c + dc + cols) % cols;
-            for (let s = 0; s < cols - 1; s++) {
-              const bt = grid[r][cur];
-              if (bt === TILE.DOOR || bt === TILE.TIMED_BOMB) {
-                cur = (cur + dc + cols) % cols;
-                continue;
-              }
-              if (!isBreakableTile(bt)) break;
-              if (isClearTargetTile(bt)) {
-                destroyed.add(cellId(r, cur));
-                if (bt === TILE.BREAK_LADDER) {
-                  let ur = r - 1;
-                  while (ur >= 0 && grid[ur][cur] === TILE.BREAK_LADDER) { destroyed.add(cellId(ur, cur)); ur -= 1; }
-                  let dr = r + 1;
-                  while (dr < rows && grid[dr][cur] === TILE.BREAK_LADDER) { destroyed.add(cellId(dr, cur)); dr += 1; }
+        if (t === TILE.BOMB) {
+          const bombKey = r + "," + c;
+          if (!triggeredBombs.has(bombKey)) {
+            triggeredBombs.add(bombKey);
+            changed = true;
+            const dirs = [-1, 1];
+            for (let di = 0; di < dirs.length; di++) {
+              const dc = dirs[di];
+              let cur = (c + dc + cols) % cols;
+              for (let s = 0; s < cols - 1; s++) {
+                const bt = g[r][cur];
+                if (bt === TILE.DOOR || bt === TILE.TIMED_BOMB) {
+                  cur = (cur + dc + cols) % cols;
+                  continue;
                 }
+                if (!isBreakableTile(bt)) break;
+                if (isClearTargetTile(bt)) {
+                  destroyed.add(oGrid[r][cur]);
+                  if (bt === TILE.BREAK_LADDER) {
+                    let ur = r - 1;
+                    while (ur >= 0 && g[ur][cur] === TILE.BREAK_LADDER) {
+                      destroyed.add(oGrid[ur][cur]);
+                      ur -= 1;
+                    }
+                    let dr = r + 1;
+                    while (dr < rows && g[dr][cur] === TILE.BREAK_LADDER) {
+                      destroyed.add(oGrid[dr][cur]);
+                      dr += 1;
+                    }
+                  }
+                }
+                cur = (cur + dc + cols) % cols;
               }
-              cur = (cur + dc + cols) % cols;
             }
           }
         }
-        if (t === TILE.PILLAR && !triggeredPillars.has(k) && r > 0) {
-          triggeredPillars.add(k);
-          const above = grid[r - 1][c];
-          if (above !== TILE.DRUM && above !== TILE.HOLE) {
-            if (isClearTargetTile(above)) destroyed.add(cellId(r - 1, c));
-            if (above === TILE.KEY && !collectedKeys.has(cellId(r - 1, c))) {
-              collectedKeys.add(cellId(r - 1, c));
-              changed = true;
+        if (t === TILE.SHOE_POD && collectedKeys.size >= totalKeys && !hasShoes) {
+          hasShoes = true;
+          changed = true;
+        }
+        if (t === TILE.PILLAR && r > 0) {
+          const pilKey = r + "," + c;
+          if (!triggeredPillars.has(pilKey)) {
+            triggeredPillars.add(pilKey);
+            const above = simGrid[r - 1][c];
+            const payload = resolvePillarFallPayload(above);
+            if (payload !== null) {
+              simGrid[r][c] = payload;
+              originGrid[r][c] = originGrid[r - 1][c];
+              simGrid[r - 1][c] = TILE.HOLE;
+              originGrid[r - 1][c] = (r - 1) + "," + c;
+            } else {
+              simGrid[r][c] = TILE.EMPTY;
+              originGrid[r][c] = r + "," + c;
             }
-            if (above === TILE.SHOE_POD && collectedKeys.size >= totalKeys && !hasShoes) {
-              hasShoes = true;
-              changed = true;
-            }
+            changed = true;
           }
         }
+      }
+      return changed;
+    }
+
+    const startSeed = [{ r: data.player.row, c: data.player.col, onDrum: false }];
+    for (let pass = 0; pass < 10; pass++) {
+      let changed = false;
+
+      const baseReach = computeReach(baseGrid, startSeed, hasShoes);
+      for (let i = 0; i < baseReach.length; i++) {
+        const st = baseReach[i];
+        const sk = stateKey(st);
+        if (!accumStates.has(sk)) accumStates.set(sk, st);
+      }
+      if (inspectReach(baseGrid, baseOriginGrid, baseReach)) changed = true;
+
+      if (triggeredPillars.size > 0) {
+        const simReach = computeReach(simGrid, Array.from(accumStates.values()), hasShoes);
+        for (let i = 0; i < simReach.length; i++) {
+          const st = simReach[i];
+          const sk = stateKey(st);
+          if (!accumStates.has(sk)) {
+            accumStates.set(sk, st);
+            changed = true;
+          }
+        }
+        if (inspectReach(simGrid, originGrid, simReach)) changed = true;
       }
 
-      if (collectedKeys.size >= totalKeys && shoePods > 0 && !hasShoes) {
-        for (let i = 0; i < finalReachCells.length; i++) {
-          const { r, c } = finalReachCells[i];
-          if (grid[r][c] === TILE.SHOE_POD) {
-            hasShoes = true;
-            changed = true;
-            break;
-          }
-        }
-      }
       if (!changed) break;
     }
 
+    const allReachCells = Array.from(accumStates.values());
     const unreachableTargets = [];
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
-        if (isClearTargetTile(grid[r][c]) && !destroyed.has(cellId(r, c))) {
-          unreachableTargets.push({ row: r, col: c, tile: grid[r][c] });
+        if (isClearTargetTile(baseGrid[r][c]) && !destroyed.has(r + "," + c)) {
+          unreachableTargets.push({ row: r, col: c, tile: baseGrid[r][c] });
         }
       }
     }
@@ -620,13 +686,13 @@
       issues.push("取れない鍵があります（取得可能 " + collectedKeys.size + "/" + totalKeys + "）");
     }
 
-    for (let i = 0; i < finalReachCells.length; i++) {
-      const cell = finalReachCells[i];
+    for (let i = 0; i < allReachCells.length; i++) {
+      const cell = allReachCells[i];
       if (!cell.onDrum) continue;
       const lc = (cell.c - 1 + cols) % cols;
       const rc = (cell.c + 1) % cols;
-      const leftExit = grid[cell.r][lc] === TILE.HOLE || (isLadderTile(grid[cell.r][lc]) && cell.r < rows - 1 && isSameLadderType(grid[cell.r][lc], grid[cell.r + 1][lc]));
-      const rightExit = grid[cell.r][rc] === TILE.HOLE || (isLadderTile(grid[cell.r][rc]) && cell.r < rows - 1 && isSameLadderType(grid[cell.r][rc], grid[cell.r + 1][rc]));
+      const leftExit = baseGrid[cell.r][lc] === TILE.HOLE || (isLadderTile(baseGrid[cell.r][lc]) && cell.r < rows - 1 && isSameLadderType(baseGrid[cell.r][lc], baseGrid[cell.r + 1][lc]));
+      const rightExit = baseGrid[cell.r][rc] === TILE.HOLE || (isLadderTile(baseGrid[cell.r][rc]) && cell.r < rows - 1 && isSameLadderType(baseGrid[cell.r][rc], baseGrid[cell.r + 1][rc]));
       if (!leftExit && !rightExit) {
         warnings.push((cell.r + 1) + "段" + (cell.c + 1) + "列の穴から下のドラム缶に落ちると出られなくなる恐れがあります");
         break;
@@ -644,7 +710,7 @@
     let foundBlockedLadder = false;
     for (let r = 1; r < rows && !foundBlockedLadder; r++) {
       for (let c = 0; c < cols; c++) {
-        if (isClimbable(grid[r][c]) && (grid[r - 1][c] === TILE.HOLE || grid[r - 1][c] === TILE.DRUM)) {
+        if (isClimbable(baseGrid[r][c]) && (baseGrid[r - 1][c] === TILE.HOLE || baseGrid[r - 1][c] === TILE.DRUM)) {
           warnings.push((r + 1) + "段" + (c + 1) + "列のハシゴ真上が穴またはドラム缶です");
           foundBlockedLadder = true;
           break;
@@ -658,7 +724,7 @@
       warnings,
       clearTargets,
       unreachableTargets,
-      reachableCount: finalReachCells.length,
+      reachableCount: allReachCells.length,
       collectedKeys: collectedKeys.size,
       totalKeys,
       hasShoes
