@@ -66,7 +66,7 @@
       -webkit-touch-callout: none;
       -webkit-tap-highlight-color: transparent;
     }
-    button:disabled {
+    button:disabled, select:disabled {
       opacity: 0.45;
       cursor: default;
     }
@@ -75,6 +75,12 @@
     button.export-btn { background: #2659a8; border-color: #5b90ff; font-weight: bold; }
     button.back-btn { background: #b45309; border-color: #f59e0b; font-weight: bold; }
     button.danger-btn { background: #6b242c; border-color: #b84452; }
+    button.ai-run-btn {
+      background: linear-gradient(135deg, #2563eb, #0d9488);
+      border-color: #60a5fa;
+      font-weight: bold;
+      padding: 7px 13px;
+    }
     .card {
       background: #171c26;
       border: 1px solid #2c364d;
@@ -191,6 +197,57 @@
       -webkit-user-select: text;
       -webkit-touch-callout: default;
     }
+    .ai-input {
+      background: #0d111a;
+      color: #eef1f6;
+      border: 1px solid #32405c;
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 0.85rem;
+      font-family: inherit;
+      user-select: text;
+      -webkit-user-select: text;
+      -webkit-touch-callout: default;
+    }
+    .ai-key-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .ai-key-row input.ai-input {
+      flex: 1 1 190px;
+      min-width: 140px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    textarea.ai-input {
+      width: 100%;
+      min-height: 46px;
+      resize: vertical;
+    }
+    .ai-chip-btn {
+      padding: 3px 8px;
+      font-size: 0.74rem;
+      background: #202838;
+    }
+    .ai-note {
+      font-size: 0.72rem;
+      color: #93a7c7;
+    }
+    .ai-result-box {
+      background: #0f141f;
+      border: 1px solid #2d3a54;
+      border-radius: 7px;
+      padding: 7px 9px;
+      font-size: 0.76rem;
+      line-height: 1.45;
+      color: #dce6f7;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .ai-result-box.ok { border-color: #2c7a4b; background: #102019; }
+    .ai-result-box.warn { border-color: #a16207; background: #211a0f; }
+    .ai-result-box.err { border-color: #991b1b; background: #241214; color: #fecaca; }
     .controls-area {
       width: 100%;
       max-width: 580px;
@@ -318,6 +375,81 @@
       </div>
     </div>
 
+    <div id="aiGenCard" class="card">
+      <div class="row-bar">
+        <div class="row-left">
+          <span style="font-size:0.84rem;font-weight:bold;color:#93c5fd;">AIステージ自動生成テスト (Gemini API)</span>
+        </div>
+        <div class="row-left">
+          <button id="aiToggleBtn" type="button">たたむ</button>
+        </div>
+      </div>
+
+      <div id="aiGenBody" style="display:flex;flex-direction:column;gap:8px;">
+        <div class="ai-key-row">
+          <input id="aiApiKeyInput" class="ai-input" type="password" placeholder="Gemini APIキー (AIza...)" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Gemini APIキー">
+          <button id="aiShowKeyBtn" type="button">表示</button>
+          <button id="aiClearKeyBtn" class="danger-btn" type="button">消去</button>
+        </div>
+        <div class="ai-note">※APIキーはお使いの端末内のみに保存され、GitHubや外部へ勝手に送信されません（Google API呼び出しのみに使用）。</div>
+
+        <div class="row-bar">
+          <div class="row-left">
+            <label>モデル:
+              <select id="aiModelSelect" aria-label="AIモデル"></select>
+            </label>
+            <label>思考:
+              <select id="aiThinkingSelect" aria-label="思考レベル">
+                <option value="auto">自動(既定)</option>
+                <option value="LOW">LOW(速め)</option>
+                <option value="MEDIUM">MEDIUM(標準)</option>
+                <option value="HIGH">HIGH(じっくり)</option>
+              </select>
+            </label>
+          </div>
+          <div id="aiCustomModelWrap" class="row-left hidden">
+            <input id="aiCustomModelInput" class="ai-input" type="text" placeholder="例: gemini-3.8-flash" style="width:190px;" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="カスタムモデルID">
+          </div>
+        </div>
+
+        <div id="aiThemePresets" class="row-left"></div>
+        <textarea id="aiThemeInput" class="ai-input" rows="2" placeholder="どんなステージを作りたいかお題を入力（例：爆弾の連鎖で一気に壁を壊せるステージ）"></textarea>
+
+        <div class="row-bar">
+          <div class="row-left">
+            <label>敵:
+              <select id="aiEnemyModeSelect" aria-label="敵の多さ">
+                <option value="auto">おまかせ</option>
+                <option value="none">なし(0)</option>
+                <option value="few">少なめ(1-2)</option>
+                <option value="many">多め(3-5)</option>
+              </select>
+            </label>
+            <label>追尾ロボ:
+              <select id="aiHunterModeSelect" aria-label="追尾ロボ有無">
+                <option value="auto">おまかせ</option>
+                <option value="none">なし</option>
+                <option value="yes">あり(1体)</option>
+              </select>
+            </label>
+            <label class="chk-label">
+              <input id="aiAutoRetryChk" type="checkbox" checked>
+              到達不可時は1回自動修正
+            </label>
+          </div>
+        </div>
+
+        <div class="row-bar">
+          <div class="row-left">
+            <button id="aiGenerateBtn" class="ai-run-btn" type="button">AIでステージ生成 (20×8)</button>
+            <button id="aiCheckCurrentBtn" type="button">今の盤面を到達チェック</button>
+          </div>
+        </div>
+
+        <div id="aiResultBox" class="ai-result-box hidden"></div>
+      </div>
+    </div>
+
     <div class="card">
       <div class="row-bar">
         <div class="row-left">
@@ -395,6 +527,7 @@
   <script src="./data/stages_31_40.js"></script>
   <script src="./data/stages_41_50.js"></script>
   <script src="./src/stage_editor.js"></script>
+  <script src="./src/ai_stage_gen.js"></script>
   <script src="./src/touch_controller.js"></script>
   <script>
     (function () {
@@ -402,6 +535,7 @@
       const { Renderer } = window.BreakerRender;
       const { STAGES } = window.BreakerStages;
       const E = window.BreakerEditor;
+      const AI = window.BreakerAIStage || null;
       const TOTAL_SLOTS = E.TOTAL_SLOTS || 50;
 
       const SWATCH_COLORS = {
@@ -476,6 +610,25 @@
       const backToEditBtn = document.getElementById("backToEditBtn");
       const playStatus = document.getElementById("playStatus");
 
+      const aiGenCard = document.getElementById("aiGenCard");
+      const aiGenBody = document.getElementById("aiGenBody");
+      const aiToggleBtn = document.getElementById("aiToggleBtn");
+      const aiApiKeyInput = document.getElementById("aiApiKeyInput");
+      const aiShowKeyBtn = document.getElementById("aiShowKeyBtn");
+      const aiClearKeyBtn = document.getElementById("aiClearKeyBtn");
+      const aiModelSelect = document.getElementById("aiModelSelect");
+      const aiThinkingSelect = document.getElementById("aiThinkingSelect");
+      const aiCustomModelWrap = document.getElementById("aiCustomModelWrap");
+      const aiCustomModelInput = document.getElementById("aiCustomModelInput");
+      const aiThemePresets = document.getElementById("aiThemePresets");
+      const aiThemeInput = document.getElementById("aiThemeInput");
+      const aiEnemyModeSelect = document.getElementById("aiEnemyModeSelect");
+      const aiHunterModeSelect = document.getElementById("aiHunterModeSelect");
+      const aiAutoRetryChk = document.getElementById("aiAutoRetryChk");
+      const aiGenerateBtn = document.getElementById("aiGenerateBtn");
+      const aiCheckCurrentBtn = document.getElementById("aiCheckCurrentBtn");
+      const aiResultBox = document.getElementById("aiResultBox");
+
       let slots = E.loadSlotsFromStorage();
       let currentSlot = 0;
       let currentToolId = "wall1";
@@ -483,6 +636,7 @@
       let actorDir = LEFT;
       let hoverCell = null;
       let mode = "edit";
+      let aiGenerating = false;
 
       const undoStacks = Array.from({ length: TOTAL_SLOTS }, () => []);
       let msgTimer = null;
@@ -605,6 +759,9 @@
         rowsSelect.value = String(data.rows);
         orbSelect.value = data.orbMode || "normal";
         undoBtn.disabled = undoStacks[currentSlot].length === 0;
+        if (!aiGenerating && aiGenerateBtn) {
+          aiGenerateBtn.textContent = "AIでステージ生成 (" + data.cols + "×" + data.rows + ")";
+        }
 
         const range = E.getRangeForSlot(currentSlot);
         exportRangeBtn.textContent = range.shortName + " を出力";
@@ -941,6 +1098,196 @@
           });
         });
       });
+
+      // ================= AIステージ自動生成テスト UI =================
+      function showAIResult(kind, text) {
+        aiResultBox.className = "ai-result-box" + (kind ? (" " + kind) : "");
+        aiResultBox.textContent = text;
+        aiResultBox.classList.remove("hidden");
+      }
+
+      function formatValidationSummary(v, extraLines) {
+        const lines = [];
+        if (v.isValid) {
+          lines.push("判定: クリア可能 OK（壊す対象 " + v.clearTargets + "個 すべて到達可能）");
+        } else {
+          lines.push("判定: 注意（到達できない場所があります）");
+        }
+        if (v.totalKeys > 0) {
+          lines.push("鍵: " + v.collectedKeys + "/" + v.totalKeys + " 取得可" + (v.hasShoes ? " / 空飛ぶ靴 使用可" : ""));
+        }
+        if (v.issues.length > 0) {
+          lines.push("問題: " + v.issues.join(" / "));
+        }
+        if (v.warnings.length > 0) {
+          lines.push("注意メモ: " + v.warnings.join(" / "));
+        }
+        if (extraLines && extraLines.length > 0) {
+          for (let i = 0; i < extraLines.length; i++) {
+            lines.push(extraLines[i]);
+          }
+        }
+        return {
+          kind: !v.isValid ? "err" : (v.warnings.length > 0 ? "warn" : "ok"),
+          text: lines.join("\n")
+        };
+      }
+
+      if (!AI) {
+        aiGenCard.classList.add("hidden");
+      } else {
+        const aiCfg = AI.loadStoredConfig();
+
+        function syncAIPanelVisibility() {
+          aiGenBody.classList.toggle("hidden", !aiCfg.panelOpen);
+          aiToggleBtn.textContent = aiCfg.panelOpen ? "たたむ" : "ひらく";
+        }
+
+        function syncAIModelControls() {
+          const preset = aiModelSelect.value;
+          aiCustomModelWrap.classList.toggle("hidden", preset !== "custom");
+          const resolved = AI.resolveModelId(preset, aiCustomModelInput.value);
+          const isGemma = resolved.toLowerCase().startsWith("gemma-");
+          aiThinkingSelect.disabled = isGemma;
+        }
+
+        function persistAICfg() {
+          aiCfg.apiKey = aiApiKeyInput.value;
+          aiCfg.modelPreset = aiModelSelect.value;
+          aiCfg.customModelId = aiCustomModelInput.value;
+          aiCfg.thinkingLevel = aiThinkingSelect.value;
+          aiCfg.theme = aiThemeInput.value;
+          aiCfg.enemyMode = aiEnemyModeSelect.value;
+          aiCfg.hunterMode = aiHunterModeSelect.value;
+          aiCfg.autoRetry = aiAutoRetryChk.checked;
+          AI.saveStoredConfig(aiCfg);
+        }
+
+        AI.MODEL_PRESETS.forEach(m => {
+          const opt = document.createElement("option");
+          opt.value = m.id;
+          opt.textContent = m.label;
+          aiModelSelect.appendChild(opt);
+        });
+
+        AI.THEME_PRESETS.forEach(t => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "ai-chip-btn";
+          btn.textContent = t.label;
+          btn.addEventListener("click", () => {
+            aiThemeInput.value = t.text;
+            persistAICfg();
+          });
+          aiThemePresets.appendChild(btn);
+        });
+
+        aiApiKeyInput.value = aiCfg.apiKey || "";
+        aiModelSelect.value = AI.MODEL_PRESETS.some(m => m.id === aiCfg.modelPreset) ? aiCfg.modelPreset : "gemini-3.8-flash";
+        aiCustomModelInput.value = aiCfg.customModelId || "";
+        aiThinkingSelect.value = aiCfg.thinkingLevel || "auto";
+        aiThemeInput.value = aiCfg.theme || AI.THEME_PRESETS[0].text;
+        aiEnemyModeSelect.value = aiCfg.enemyMode || "auto";
+        aiHunterModeSelect.value = aiCfg.hunterMode || "auto";
+        aiAutoRetryChk.checked = aiCfg.autoRetry !== false;
+
+        syncAIPanelVisibility();
+        syncAIModelControls();
+
+        aiToggleBtn.addEventListener("click", () => {
+          aiCfg.panelOpen = !aiCfg.panelOpen;
+          AI.saveStoredConfig(aiCfg);
+          syncAIPanelVisibility();
+        });
+
+        aiShowKeyBtn.addEventListener("click", () => {
+          const isPwd = aiApiKeyInput.type === "password";
+          aiApiKeyInput.type = isPwd ? "text" : "password";
+          aiShowKeyBtn.textContent = isPwd ? "隠す" : "表示";
+        });
+
+        aiClearKeyBtn.addEventListener("click", () => {
+          aiApiKeyInput.value = "";
+          persistAICfg();
+          showStatus("保存していたAPIキーを消去しました");
+        });
+
+        [aiApiKeyInput, aiCustomModelInput, aiThemeInput].forEach(el => {
+          el.addEventListener("input", persistAICfg);
+        });
+        [aiModelSelect, aiThinkingSelect, aiEnemyModeSelect, aiHunterModeSelect, aiAutoRetryChk].forEach(el => {
+          el.addEventListener("change", () => {
+            syncAIModelControls();
+            persistAICfg();
+          });
+        });
+
+        aiCheckCurrentBtn.addEventListener("click", () => {
+          const v = AI.validateStageData(currentData());
+          const info = formatValidationSummary(v, []);
+          showAIResult(info.kind, "【STAGE " + (currentSlot + 1) + " 到達チェック結果】\n" + info.text);
+        });
+
+        aiGenerateBtn.addEventListener("click", async () => {
+          if (aiGenerating) return;
+          persistAICfg();
+
+          const targetSlot = currentSlot;
+          const targetCols = currentData().cols;
+          const targetRows = currentData().rows;
+
+          aiGenerating = true;
+          aiGenerateBtn.disabled = true;
+          aiCheckCurrentBtn.disabled = true;
+          aiGenerateBtn.textContent = "生成中...";
+          showAIResult("", "リクエスト準備中...");
+
+          try {
+            const res = await AI.generateStageWithGemini({
+              apiKey: aiApiKeyInput.value,
+              modelPreset: aiModelSelect.value,
+              customModelId: aiCustomModelInput.value,
+              thinkingLevel: aiThinkingSelect.value,
+              theme: aiThemeInput.value,
+              enemyMode: aiEnemyModeSelect.value,
+              hunterMode: aiHunterModeSelect.value,
+              autoRetry: aiAutoRetryChk.checked,
+              cols: targetCols,
+              rows: targetRows,
+              slotIdx: targetSlot,
+              onProgress: msg => showAIResult("", msg)
+            });
+
+            pushUndo(null, targetSlot);
+            res.stageData.name = "STAGE " + (targetSlot + 1);
+            slots[targetSlot] = res.stageData;
+            saveSlots();
+
+            const extra = [];
+            extra.push("モデル: " + res.modelId + " / 所要: " + (res.elapsedMs / 1000).toFixed(1) + "秒 / 試行: " + res.attempts + "回" +
+              (res.totalTokens ? (" / トークン: " + res.totalTokens) : ""));
+            if (res.designNote) extra.push("AIの設計メモ: " + res.designNote);
+            if (res.parseNotes && res.parseNotes.length > 0) extra.push("自動補正: " + res.parseNotes.join(" / "));
+
+            const summary = formatValidationSummary(res.validation, extra);
+            showAIResult(summary.kind, summary.text);
+
+            if (mode === "edit") {
+              currentSlot = targetSlot;
+              refreshAllEdit();
+            }
+            showStatus("STAGE " + (targetSlot + 1) + " にAI生成ステージを反映しました（↩で元に戻せます）");
+          } catch (err) {
+            showAIResult("err", "生成失敗: " + (err && err.message ? err.message : String(err)));
+            showStatus("AI生成に失敗しました");
+          } finally {
+            aiGenerating = false;
+            aiGenerateBtn.disabled = false;
+            aiCheckCurrentBtn.disabled = false;
+            aiGenerateBtn.textContent = "AIでステージ生成 (" + currentData().cols + "×" + currentData().rows + ")";
+          }
+        });
+      }
 
       // 書き出し・読み込み
       exportRangeBtn.addEventListener("click", () => {
