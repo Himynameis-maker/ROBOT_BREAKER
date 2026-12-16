@@ -2,14 +2,14 @@
 # -*- coding: utf-8 -*-
 """
 Robot Breaker 用 Recurrent PPO (CNN + MLP + GRU) 学習スクリプト
-Google Colab T4 GPU / チェックポイント自動引き継ぎ / 重みJSON出力対応
+Google Colab T4 GPU / 実力連動カリキュラム / 停止時安全保存 / 重みJSON出力対応
 """
 
 import argparse
 import base64
 import json
-import math
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -68,7 +68,6 @@ class ActorCriticGRU(nn.Module):
         return torch.relu(self.fc_fuse(cat))
 
     def get_states(self, grid, scalar, gru_state, done):
-        # grid: [T*B, C, H, W], scalar: [T*B, S], gru_state: [1, B, H], done: [T, B]
         fused = self.encode_features(grid, scalar)
         batch_size = gru_state.shape[1]
         seq_len = fused.shape[0] // batch_size
@@ -138,7 +137,7 @@ class ActorCriticGRU(nn.Module):
 
 
 class VecNodeEnv:
-    def __init__(self, worker_js, num_workers=4, envs_per_worker=4, seed=42, curriculum=0.0, max_steps=1500):
+    def __init__(self, worker_js, num_workers=4, envs_per_worker=4, seed=42, curriculum=0.0, max_steps=320):
         self.num_workers = num_workers
         self.envs_per_worker = envs_per_worker
         self.num_envs = num_workers * envs_per_worker
@@ -152,6 +151,7 @@ class VecNodeEnv:
                 stderr=sys.stderr,
                 text=True,
                 bufsize=1,
+                start_new_session=(os.name != "nt"),
             )
             self.procs.append(proc)
 
@@ -166,8 +166,7 @@ class VecNodeEnv:
             proc.stdin.write(json.dumps(cmd) + "\n")
             proc.stdin.flush()
 
-        grids = []
-        scalars = []
+        grids, scalars = [], []
         for proc in self.procs:
             resp = json.loads(proc.stdout.readline())
             if not resp.get("ok"):
@@ -245,7 +244,6 @@ class VecNodeEnv:
 
 
 def verify_js_parity(agent, repo_root):
-    """PyTorch 推論と src/ai_player.js の ActorGRUNet 推論が一致するか自動検証"""
     rng = np.random.default_rng(123)
     grid_np = rng.uniform(0, 1, size=(1, GRID_CHANNELS, MAX_ROWS, MAX_COLS)).astype(np.float32)
     scalar_np = rng.uniform(-1, 1, size=(1, SCALAR_DIM)).astype(np.float32)
@@ -309,28 +307,33 @@ def save_weights_json(agent, out_path, meta=None):
     os.replace(tmp_path, out_path)
 
 
+def calc_max_ep_steps(curriculum, max_ep_steps):
+    base = min(320, max_ep_steps)
+    return int(base + (max_ep_steps - base) * (curriculum ** 0.8))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Robot Breaker Recurrent PPO Trainer")
-    parser.add_argument("--total-timesteps", type=int, default=8_000_000, help="目標総ステップ数")
+    parser.add_argument("--total-timesteps", type=int, default=12_000_000, help="目標総ステップ数")
     parser.add_argument("--num-workers", type=int, default=4, help="並列Nodeプロセス数")
     parser.add_argument("--envs-per-worker", type=int, default=4, help="1プロセスあたり環境数")
     parser.add_argument("--num-steps", type=int, default=128, help="1ロールアウトあたりのステップ数")
     parser.add_argument("--chunk-len", type=int, default=32, help="GRU更新時のシーケンス長")
     parser.add_argument("--num-minibatches", type=int, default=4, help="ミニバッチ分割数")
     parser.add_argument("--update-epochs", type=int, default=4, help="PPOエポック数")
-    parser.add_argument("--max-ep-steps", type=int, default=1500, help="1試行の最大ステップ数(4F刻みで約100秒)")
+    parser.add_argument("--max-ep-steps", type=int, default=1500, help="高難度時の最大ステップ数")
     parser.add_argument("--lr", type=float, default=2.5e-4, help="学習率")
-    parser.add_argument("--gamma", type=float, default=0.996, help="割引率(長期ギミック向けに高め)")
+    parser.add_argument("--gamma", type=float, default=0.996, help="割引率")
     parser.add_argument("--gae-lambda", type=float, default=0.96, help="GAEラムダ")
     parser.add_argument("--clip-coef", type=float, default=0.2, help="PPOクリップ係数")
-    parser.add_argument("--ent-coef-start", type=float, default=0.02, help="初期エントロピー係数")
-    parser.add_argument("--ent-coef-end", type=float, default=0.008, help="終盤エントロピー係数")
+    parser.add_argument("--ent-coef-start", type=float, default=0.015, help="初期エントロピー係数")
+    parser.add_argument("--ent-coef-end", type=float, default=0.005, help="終盤エントロピー係数")
     parser.add_argument("--vf-coef", type=float, default=0.5, help="Critic損失重み")
     parser.add_argument("--max-grad-norm", type=float, default=0.5, help="勾配クリッピング")
-    parser.add_argument("--curriculum-steps", type=int, default=3_000_000, help="難易度1.0到達目安ステップ")
     parser.add_argument("--save-dir", type=str, default="", help="チェックポイント＆重みJSON保存先")
     parser.add_argument("--save-interval", type=int, default=15, help="何回のPPO更新ごとに保存するか")
     parser.add_argument("--resume", type=str, default="auto", help="auto / none / チェックポイント.ptパス")
+    parser.add_argument("--reset-curriculum", action="store_true", help="重みを引き継ぎつつ難易度だけ0.0からやり直す")
     parser.add_argument("--export-only", action="store_true", help="学習せず最新.ptから重みJSONだけ書き出す")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -352,9 +355,10 @@ def main():
     update_idx = 0
     curriculum = 0.0
     best_score = -1e9
-    recent_cleared = deque(maxlen=150)
-    recent_returns = deque(maxlen=150)
-    recent_steps = deque(maxlen=150)
+    recent_cleared = deque(maxlen=100)
+    curr_window_cleared = deque(maxlen=80)
+    recent_returns = deque(maxlen=100)
+    recent_steps = deque(maxlen=100)
 
     resume_path = None
     if args.resume == "auto":
@@ -371,13 +375,19 @@ def main():
         optimizer.load_state_dict(ckpt["optimizer"])
         global_step = int(ckpt.get("global_step", 0))
         update_idx = int(ckpt.get("update_idx", 0))
-        curriculum = float(ckpt.get("curriculum", 0.0))
-        best_score = float(ckpt.get("best_score", -1e9))
-        for v in ckpt.get("recent_cleared", []):
-            recent_cleared.append(v)
-        for v in ckpt.get("recent_returns", []):
-            recent_returns.append(v)
-        print(f"[Resume] 続きから再開: step={global_step:,}, update={update_idx}, curriculum={curriculum:.3f}")
+        if args.reset_curriculum:
+            curriculum = 0.0
+            best_score = -1e9
+            print(f"[Resume] 重みを引き継ぎ、難易度と評価履歴のみ curr=0.00 にリセットします (step={global_step:,})")
+        else:
+            curriculum = float(ckpt.get("curriculum", 0.0))
+            best_score = float(ckpt.get("best_score", -1e9))
+            for v in ckpt.get("recent_cleared", []):
+                recent_cleared.append(v)
+                curr_window_cleared.append(v)
+            for v in ckpt.get("recent_returns", []):
+                recent_returns.append(v)
+            print(f"[Resume] 続きから再開: step={global_step:,}, update={update_idx}, curriculum={curriculum:.3f}")
     else:
         print("[Start] 新規学習を開始します")
 
@@ -390,13 +400,27 @@ def main():
         return
 
     num_envs = args.num_workers * args.envs_per_worker
-    batch_size = num_envs * args.num_steps
-    assert args.num_steps % args.chunk_len == 0, "num_steps は chunk_len の倍数にしてください"
+    assert args.num_steps % args.chunk_len == 0
     chunks_per_env = args.num_steps // args.chunk_len
     total_chunks = num_envs * chunks_per_env
-    assert total_chunks % args.num_minibatches == 0, "総チャンク数は num_minibatches で割り切れる必要があります"
+    assert total_chunks % args.num_minibatches == 0
     chunks_per_mb = total_chunks // args.num_minibatches
 
+    stop_requested = {"flag": False}
+    prev_sigint = signal.getsignal(signal.SIGINT)
+
+    def handle_sigint(signum, frame):
+        if stop_requested["flag"]:
+            print("\n[Stop] 強制中断されました")
+            if callable(prev_sigint):
+                prev_sigint(signum, frame)
+            raise KeyboardInterrupt
+        stop_requested["flag"] = True
+        print("\n[Stop] 停止要求を受け取りました。現在の1更新を完了して保存します...")
+
+    signal.signal(signal.SIGINT, handle_sigint)
+
+    cur_max_steps = calc_max_ep_steps(curriculum, args.max_ep_steps)
     worker_js = repo_root / "rl" / "env_worker.js"
     envs = VecNodeEnv(
         worker_js=worker_js,
@@ -404,8 +428,42 @@ def main():
         envs_per_worker=args.envs_per_worker,
         seed=args.seed,
         curriculum=curriculum,
-        max_steps=args.max_ep_steps,
+        max_steps=cur_max_steps,
     )
+
+    def save_checkpoint_and_json(clear_rate, mean_ret, check_best=True):
+        nonlocal best_score
+        ckpt = {
+            "model": agent.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "global_step": global_step,
+            "update_idx": update_idx,
+            "curriculum": curriculum,
+            "best_score": best_score,
+            "recent_cleared": list(recent_cleared),
+            "recent_returns": list(recent_returns),
+        }
+        latest_pt = save_dir / "latest.pt"
+        tmp_pt = str(latest_pt) + ".tmp"
+        torch.save(ckpt, tmp_pt)
+        os.replace(tmp_pt, latest_pt)
+
+        meta = {
+            "global_step": global_step,
+            "curriculum": round(curriculum, 3),
+            "clear_rate": round(clear_rate, 3),
+            "mean_return": round(mean_ret, 2),
+        }
+        save_weights_json(agent, save_dir / "weights_latest.json", meta)
+
+        if check_best and len(curr_window_cleared) >= 40:
+            eval_score = curriculum * 100.0 + clear_rate * 50.0 + mean_ret * 0.5
+            if eval_score > best_score:
+                best_score = eval_score
+                ckpt["best_score"] = best_score
+                torch.save(ckpt, save_dir / "best.pt")
+                save_weights_json(agent, save_dir / "weights_best.json", meta)
+                print(f"  -> [Best 更新] weights_best.json 保存 (score={best_score:.1f})")
 
     try:
         obs_grid_np, obs_scalar_np = envs.reset_state()
@@ -457,11 +515,12 @@ def main():
                 next_done = torch.from_numpy(done_np).to(device)
 
                 for info in infos:
-                    recent_cleared.append(1.0 if info["cleared"] else 0.0)
+                    c_val = 1.0 if info["cleared"] else 0.0
+                    recent_cleared.append(c_val)
+                    curr_window_cleared.append(c_val)
                     recent_returns.append(info["epReturn"])
                     recent_steps.append(info["steps"])
 
-            # GAE (Generalized Advantage Estimation)
             with torch.no_grad():
                 next_value = agent.get_value(next_grid, next_scalar, next_gru_state, next_done).reshape(1, -1)
                 b_advantages = torch.zeros_like(b_rewards)
@@ -478,7 +537,6 @@ def main():
                     b_advantages[t] = lastgaelam
                 b_returns = b_advantages + b_values
 
-            # チャンク形状 [chunks_per_env, num_envs, chunk_len, ...] -> [total_chunks, chunk_len, ...]
             def to_chunks(tensor, extra_shape=()):
                 t = tensor.reshape(chunks_per_env, args.chunk_len, num_envs, *extra_shape)
                 t = t.permute(0, 2, 1, *range(3, t.ndim))
@@ -503,7 +561,6 @@ def main():
                 np.random.shuffle(chunk_indices)
                 for start in range(0, total_chunks, chunks_per_mb):
                     mb_idx = chunk_indices[start : start + chunks_per_mb]
-                    # GRUバッチの軸は [chunk_len, chunks_per_mb, ...]
                     mb_g = c_grids[mb_idx].permute(1, 0, 2, 3, 4).reshape(-1, GRID_CHANNELS, MAX_ROWS, MAX_COLS)
                     mb_s = c_scalars[mb_idx].permute(1, 0, 2).reshape(-1, SCALAR_DIM)
                     mb_a = c_actions[mb_idx].permute(1, 0).reshape(-1)
@@ -514,7 +571,6 @@ def main():
                     mb_d = c_dones[mb_idx].permute(1, 0)
                     mb_h0 = c_init_h[mb_idx].unsqueeze(0)
 
-                    # 各シーケンス開始点の hidden は既に前ステップの reset 適用済みなので、t=0 の二重リセットはしない
                     mb_d_seq = mb_d.clone()
                     mb_d_seq[0] = 0.0
 
@@ -548,17 +604,25 @@ def main():
                     v_losses.append(v_loss.item())
                     ent_losses.append(ent_loss.item())
 
-            # 適応型カリキュラム更新（クリア率とステップ数からゆっくり難化）
+            # 完全実力連動カリキュラム判定（同難易度で40戦以上こなしてから昇格・降格）
             clear_rate = float(np.mean(recent_cleared)) if len(recent_cleared) > 0 else 0.0
+            win_clr = float(np.mean(curr_window_cleared)) if len(curr_window_cleared) > 0 else 0.0
             mean_ret = float(np.mean(recent_returns)) if len(recent_returns) > 0 else 0.0
             mean_ep_len = float(np.mean(recent_steps)) if len(recent_steps) > 0 else 0.0
 
-            target_floor = min(1.0, global_step / max(1, args.curriculum_steps))
-            if len(recent_cleared) >= 30 and clear_rate >= 0.48:
-                curriculum = min(1.0, curriculum + 0.015)
-            elif curriculum < target_floor * 0.7:
-                curriculum = min(1.0, curriculum + 0.005)
-            envs.set_curriculum(curriculum)
+            prev_curr = curriculum
+            if len(curr_window_cleared) >= 40:
+                if win_clr >= 0.65:
+                    curriculum = min(1.0, curriculum + 0.03)
+                elif win_clr >= 0.50:
+                    curriculum = min(1.0, curriculum + 0.015)
+                elif len(curr_window_cleared) >= 60 and win_clr < 0.20 and curriculum > 0.0:
+                    curriculum = max(0.0, curriculum - 0.02)
+
+            if curriculum != prev_curr:
+                curr_window_cleared.clear()
+                cur_max_steps = calc_max_ep_steps(curriculum, args.max_ep_steps)
+                envs.set_curriculum(curriculum, max_steps=cur_max_steps)
 
             elapsed = max(1e-6, time.time() - start_time)
             sps = int((global_step - session_start_step) / elapsed)
@@ -569,41 +633,16 @@ def main():
                 f"ent={np.mean(ent_losses):.3f}"
             )
 
-            # 定期チェックポイント＆重みJSON保存
+            if stop_requested["flag"]:
+                save_checkpoint_and_json(clear_rate, mean_ret, check_best=True)
+                print(f"[Stop] 最新状態を保存して安全に停止しました (step={global_step:,})")
+                break
+
             if update_idx % args.save_interval == 0 or global_step >= args.total_timesteps:
-                ckpt = {
-                    "model": agent.state_dict(),
-                    "optimizer": optimizer.state_dict(),
-                    "global_step": global_step,
-                    "update_idx": update_idx,
-                    "curriculum": curriculum,
-                    "best_score": best_score,
-                    "recent_cleared": list(recent_cleared),
-                    "recent_returns": list(recent_returns),
-                }
-                latest_pt = save_dir / "latest.pt"
-                tmp_pt = str(latest_pt) + ".tmp"
-                torch.save(ckpt, tmp_pt)
-                os.replace(tmp_pt, latest_pt)
-
-                meta = {
-                    "global_step": global_step,
-                    "curriculum": round(curriculum, 3),
-                    "clear_rate": round(clear_rate, 3),
-                    "mean_return": round(mean_ret, 2),
-                }
-                save_weights_json(agent, save_dir / "weights_latest.json", meta)
-
-                # 高難度・高クリア率の記録更新時にベスト保存
-                eval_score = curriculum * 100.0 + clear_rate * 50.0 + mean_ret * 0.5
-                if len(recent_cleared) >= 40 and eval_score > best_score:
-                    best_score = eval_score
-                    ckpt["best_score"] = best_score
-                    torch.save(ckpt, save_dir / "best.pt")
-                    save_weights_json(agent, save_dir / "weights_best.json", meta)
-                    print(f"  -> [Best 更新] weights_best.json 保存 (score={best_score:.1f})")
+                save_checkpoint_and_json(clear_rate, mean_ret, check_best=True)
 
     finally:
+        signal.signal(signal.SIGINT, prev_sigint)
         envs.close()
         print("[Done] 全Nodeワーカーを安全に終了しました。")
 
