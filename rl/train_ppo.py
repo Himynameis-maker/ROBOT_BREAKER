@@ -1,0 +1,612 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Robot Breaker 用 Recurrent PPO (CNN + MLP + GRU) 学習スクリプト
+Google Colab T4 GPU / チェックポイント自動引き継ぎ / 重みJSON出力対応
+"""
+
+import argparse
+import base64
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.distributions.categorical import Categorical
+
+GRID_CHANNELS = 23
+MAX_ROWS = 10
+MAX_COLS = 24
+SCALAR_DIM = 42
+NUM_ACTIONS = 6
+GRU_HIDDEN = 192
+
+
+def layer_init(layer, std=np.sqrt(2.0), bias_const=0.0):
+    nn.init.orthogonal_(layer.weight, std)
+    if layer.bias is not None:
+        nn.init.constant_(layer.bias, bias_const)
+    return layer
+
+
+class ActorCriticGRU(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv1 = layer_init(nn.Conv2d(GRID_CHANNELS, 32, kernel_size=3, stride=1, padding=1))
+        self.conv2 = layer_init(nn.Conv2d(32, 48, kernel_size=3, stride=2, padding=1))
+        self.conv3 = layer_init(nn.Conv2d(48, 64, kernel_size=3, stride=2, padding=1))
+        self.fc_grid = layer_init(nn.Linear(64 * 3 * 6, 128))
+        self.fc_scalar = layer_init(nn.Linear(SCALAR_DIM, 64))
+        self.fc_fuse = layer_init(nn.Linear(192, 192))
+
+        self.gru = nn.GRU(192, GRU_HIDDEN)
+        for name, param in self.gru.named_parameters():
+            if "bias" in name:
+                nn.init.constant_(param, 0.0)
+            elif "weight" in name:
+                nn.init.orthogonal_(param, 1.0)
+
+        self.actor = layer_init(nn.Linear(GRU_HIDDEN, NUM_ACTIONS), std=0.01)
+        self.critic = layer_init(nn.Linear(GRU_HIDDEN, 1), std=1.0)
+
+    def encode_features(self, grid, scalar):
+        x = torch.relu(self.conv1(grid))
+        x = torch.relu(self.conv2(x))
+        x = torch.relu(self.conv3(x))
+        x = x.reshape(x.shape[0], -1)
+        g_feat = torch.relu(self.fc_grid(x))
+        s_feat = torch.relu(self.fc_scalar(scalar))
+        cat = torch.cat([g_feat, s_feat], dim=-1)
+        return torch.relu(self.fc_fuse(cat))
+
+    def get_states(self, grid, scalar, gru_state, done):
+        # grid: [T*B, C, H, W], scalar: [T*B, S], gru_state: [1, B, H], done: [T, B]
+        fused = self.encode_features(grid, scalar)
+        batch_size = gru_state.shape[1]
+        seq_len = fused.shape[0] // batch_size
+        fused = fused.reshape(seq_len, batch_size, 192)
+        done = done.reshape(seq_len, batch_size)
+
+        outputs = []
+        h = gru_state
+        for t in range(seq_len):
+            reset_mask = (1.0 - done[t]).view(1, batch_size, 1)
+            h = h * reset_mask
+            out, h = self.gru(fused[t : t + 1], h)
+            outputs.append(out)
+        hidden_seq = torch.cat(outputs, dim=0).reshape(seq_len * batch_size, GRU_HIDDEN)
+        return hidden_seq, h
+
+    def get_value(self, grid, scalar, gru_state, done):
+        hidden_seq, _ = self.get_states(grid, scalar, gru_state, done)
+        return self.critic(hidden_seq)
+
+    def get_action_and_value(self, grid, scalar, gru_state, done, action=None):
+        hidden_seq, next_h = self.get_states(grid, scalar, gru_state, done)
+        logits = self.actor(hidden_seq)
+        probs = Categorical(logits=logits)
+        if action is None:
+            action = probs.sample()
+        return action, probs.log_prob(action), probs.entropy(), self.critic(hidden_seq), next_h
+
+    def export_weights_dict(self, round_digits=5):
+        def to_list(tensor):
+            arr = tensor.detach().cpu().float().numpy().reshape(-1)
+            if round_digits is not None:
+                return [round(float(v), round_digits) for v in arr]
+            return [float(v) for v in arr]
+
+        return {
+            "format": "robot-breaker-ppo-v1",
+            "arch": {
+                "grid_channels": GRID_CHANNELS,
+                "max_rows": MAX_ROWS,
+                "max_cols": MAX_COLS,
+                "scalar_dim": SCALAR_DIM,
+                "num_actions": NUM_ACTIONS,
+                "gru_hidden": GRU_HIDDEN,
+            },
+            "weights": {
+                "conv1_w": to_list(self.conv1.weight),
+                "conv1_b": to_list(self.conv1.bias),
+                "conv2_w": to_list(self.conv2.weight),
+                "conv2_b": to_list(self.conv2.bias),
+                "conv3_w": to_list(self.conv3.weight),
+                "conv3_b": to_list(self.conv3.bias),
+                "fc_grid_w": to_list(self.fc_grid.weight),
+                "fc_grid_b": to_list(self.fc_grid.bias),
+                "fc_scalar_w": to_list(self.fc_scalar.weight),
+                "fc_scalar_b": to_list(self.fc_scalar.bias),
+                "fc_fuse_w": to_list(self.fc_fuse.weight),
+                "fc_fuse_b": to_list(self.fc_fuse.bias),
+                "gru_w_ih": to_list(self.gru.weight_ih_l0),
+                "gru_w_hh": to_list(self.gru.weight_hh_l0),
+                "gru_b_ih": to_list(self.gru.bias_ih_l0),
+                "gru_b_hh": to_list(self.gru.bias_hh_l0),
+                "actor_w": to_list(self.actor.weight),
+                "actor_b": to_list(self.actor.bias),
+            },
+        }
+
+
+class VecNodeEnv:
+    def __init__(self, worker_js, num_workers=4, envs_per_worker=4, seed=42, curriculum=0.0, max_steps=1500):
+        self.num_workers = num_workers
+        self.envs_per_worker = envs_per_worker
+        self.num_envs = num_workers * envs_per_worker
+        self.procs = []
+
+        for w_idx in range(num_workers):
+            proc = subprocess.Popen(
+                ["node", str(worker_js)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=sys.stderr,
+                text=True,
+                bufsize=1,
+            )
+            self.procs.append(proc)
+
+        for w_idx, proc in enumerate(self.procs):
+            cmd = {
+                "cmd": "init",
+                "numEnvs": envs_per_worker,
+                "seed": seed + w_idx * 10007,
+                "curriculum": curriculum,
+                "maxSteps": max_steps,
+            }
+            proc.stdin.write(json.dumps(cmd) + "\n")
+            proc.stdin.flush()
+
+        grids = []
+        scalars = []
+        for proc in self.procs:
+            resp = json.loads(proc.stdout.readline())
+            if not resp.get("ok"):
+                raise RuntimeError(f"Worker init failed: {resp}")
+            g, s = self._decode_obs(resp, envs_per_worker)
+            grids.append(g)
+            scalars.append(s)
+
+        self.last_grid = np.concatenate(grids, axis=0)
+        self.last_scalar = np.concatenate(scalars, axis=0)
+
+    def _decode_obs(self, msg, n):
+        g = np.frombuffer(base64.b64decode(msg["grid_b64"]), dtype=np.float32).reshape(
+            n, GRID_CHANNELS, MAX_ROWS, MAX_COLS
+        ).copy()
+        s = np.frombuffer(base64.b64decode(msg["scalar_b64"]), dtype=np.float32).reshape(
+            n, SCALAR_DIM
+        ).copy()
+        return g, s
+
+    def reset_state(self):
+        return self.last_grid, self.last_scalar
+
+    def set_curriculum(self, curriculum, max_steps=None):
+        for proc in self.procs:
+            cmd = {"cmd": "set_curriculum", "curriculum": float(curriculum)}
+            if max_steps is not None:
+                cmd["maxSteps"] = int(max_steps)
+            proc.stdin.write(json.dumps(cmd) + "\n")
+            proc.stdin.flush()
+        for proc in self.procs:
+            proc.stdout.readline()
+
+    def step(self, actions):
+        actions_list = [int(a) for a in actions]
+        for w_idx, proc in enumerate(self.procs):
+            start = w_idx * self.envs_per_worker
+            end = start + self.envs_per_worker
+            proc.stdin.write(json.dumps({"cmd": "step", "actions": actions_list[start:end]}) + "\n")
+            proc.stdin.flush()
+
+        grids, scalars = [], []
+        rewards, terminated, truncated, infos = [], [], [], []
+        for proc in self.procs:
+            resp = json.loads(proc.stdout.readline())
+            g, s = self._decode_obs(resp, self.envs_per_worker)
+            grids.append(g)
+            scalars.append(s)
+            rewards.extend(resp["rewards"])
+            terminated.extend(resp["terminated"])
+            truncated.extend(resp["truncated"])
+            infos.extend(resp["infos"])
+
+        self.last_grid = np.concatenate(grids, axis=0)
+        self.last_scalar = np.concatenate(scalars, axis=0)
+        return (
+            self.last_grid,
+            self.last_scalar,
+            np.asarray(rewards, dtype=np.float32),
+            np.asarray(terminated, dtype=np.float32),
+            np.asarray(truncated, dtype=np.float32),
+            infos,
+        )
+
+    def close(self):
+        for proc in self.procs:
+            try:
+                if proc.poll() is None:
+                    proc.stdin.write('{"cmd":"close"}\n')
+                    proc.stdin.flush()
+                    proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+        self.procs = []
+
+
+def verify_js_parity(agent, repo_root):
+    """PyTorch 推論と src/ai_player.js の ActorGRUNet 推論が一致するか自動検証"""
+    rng = np.random.default_rng(123)
+    grid_np = rng.uniform(0, 1, size=(1, GRID_CHANNELS, MAX_ROWS, MAX_COLS)).astype(np.float32)
+    scalar_np = rng.uniform(-1, 1, size=(1, SCALAR_DIM)).astype(np.float32)
+    device = next(agent.parameters()).device
+
+    with torch.no_grad():
+        g_t = torch.from_numpy(grid_np).to(device)
+        s_t = torch.from_numpy(scalar_np).to(device)
+        h_t = torch.zeros((1, 1, GRU_HIDDEN), device=device)
+        d_t = torch.zeros((1, 1), device=device)
+        hidden_seq, _ = agent.get_states(g_t, s_t, h_t, d_t)
+        pt_logits = agent.actor(hidden_seq).cpu().numpy()[0]
+
+    weights_obj = agent.export_weights_dict(round_digits=6)
+    ai_player_path = str((repo_root / "src" / "ai_player.js").resolve())
+    js_script = (
+        f"const AI = require({json.dumps(ai_player_path)});\n"
+        "let buf = '';\n"
+        "process.stdin.on('data', d => buf += d);\n"
+        "process.stdin.on('end', () => {\n"
+        "  const inp = JSON.parse(buf);\n"
+        "  const net = new AI.ActorGRUNet(inp.weights);\n"
+        "  const g = new Float32Array(inp.grid);\n"
+        "  const s = new Float32Array(inp.scalar);\n"
+        "  const out = net.forward(g, s, { greedy: true });\n"
+        "  process.stdout.write(JSON.stringify(Array.from(out.logits)));\n"
+        "});\n"
+    )
+    res = subprocess.run(
+        ["node", "-e", js_script],
+        input=json.dumps({
+            "weights": weights_obj,
+            "grid": grid_np.reshape(-1).tolist(),
+            "scalar": scalar_np.reshape(-1).tolist(),
+        }),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    js_logits = np.asarray(json.loads(res.stdout), dtype=np.float32)
+    max_diff = float(np.max(np.abs(pt_logits - js_logits)))
+    print(f"[Parity Check] PyTorch vs ai_player.js max logits diff = {max_diff:.6f}")
+    if max_diff > 1e-3:
+        raise RuntimeError(f"JS推論との不一致を検出しました (diff={max_diff})")
+
+
+def detect_default_save_dir(repo_root):
+    drive_root = Path("/content/drive/MyDrive")
+    if drive_root.exists():
+        return drive_root / "robot_breaker_rl"
+    return repo_root / "rl" / "checkpoints"
+
+
+def save_weights_json(agent, out_path, meta=None):
+    data = agent.export_weights_dict(round_digits=5)
+    if meta:
+        data["meta"] = meta
+    tmp_path = str(out_path) + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, separators=(",", ":"))
+    os.replace(tmp_path, out_path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Robot Breaker Recurrent PPO Trainer")
+    parser.add_argument("--total-timesteps", type=int, default=8_000_000, help="目標総ステップ数")
+    parser.add_argument("--num-workers", type=int, default=4, help="並列Nodeプロセス数")
+    parser.add_argument("--envs-per-worker", type=int, default=4, help="1プロセスあたり環境数")
+    parser.add_argument("--num-steps", type=int, default=128, help="1ロールアウトあたりのステップ数")
+    parser.add_argument("--chunk-len", type=int, default=32, help="GRU更新時のシーケンス長")
+    parser.add_argument("--num-minibatches", type=int, default=4, help="ミニバッチ分割数")
+    parser.add_argument("--update-epochs", type=int, default=4, help="PPOエポック数")
+    parser.add_argument("--max-ep-steps", type=int, default=1500, help="1試行の最大ステップ数(4F刻みで約100秒)")
+    parser.add_argument("--lr", type=float, default=2.5e-4, help="学習率")
+    parser.add_argument("--gamma", type=float, default=0.996, help="割引率(長期ギミック向けに高め)")
+    parser.add_argument("--gae-lambda", type=float, default=0.96, help="GAEラムダ")
+    parser.add_argument("--clip-coef", type=float, default=0.2, help="PPOクリップ係数")
+    parser.add_argument("--ent-coef-start", type=float, default=0.02, help="初期エントロピー係数")
+    parser.add_argument("--ent-coef-end", type=float, default=0.008, help="終盤エントロピー係数")
+    parser.add_argument("--vf-coef", type=float, default=0.5, help="Critic損失重み")
+    parser.add_argument("--max-grad-norm", type=float, default=0.5, help="勾配クリッピング")
+    parser.add_argument("--curriculum-steps", type=int, default=3_000_000, help="難易度1.0到達目安ステップ")
+    parser.add_argument("--save-dir", type=str, default="", help="チェックポイント＆重みJSON保存先")
+    parser.add_argument("--save-interval", type=int, default=15, help="何回のPPO更新ごとに保存するか")
+    parser.add_argument("--resume", type=str, default="auto", help="auto / none / チェックポイント.ptパス")
+    parser.add_argument("--export-only", action="store_true", help="学習せず最新.ptから重みJSONだけ書き出す")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    save_dir = Path(args.save_dir) if args.save_dir else detect_default_save_dir(repo_root)
+    save_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[Setup] 保存先フォルダ: {save_dir}")
+
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"[Setup] Device: {device}")
+
+    agent = ActorCriticGRU().to(device)
+    optimizer = optim.Adam(agent.parameters(), lr=args.lr, eps=1e-5)
+
+    global_step = 0
+    update_idx = 0
+    curriculum = 0.0
+    best_score = -1e9
+    recent_cleared = deque(maxlen=150)
+    recent_returns = deque(maxlen=150)
+    recent_steps = deque(maxlen=150)
+
+    resume_path = None
+    if args.resume == "auto":
+        cand = save_dir / "latest.pt"
+        if cand.exists():
+            resume_path = cand
+    elif args.resume != "none":
+        resume_path = Path(args.resume)
+
+    if resume_path and resume_path.exists():
+        print(f"[Resume] チェックポイント読み込み: {resume_path}")
+        ckpt = torch.load(resume_path, map_location=device, weights_only=False)
+        agent.load_state_dict(ckpt["model"])
+        optimizer.load_state_dict(ckpt["optimizer"])
+        global_step = int(ckpt.get("global_step", 0))
+        update_idx = int(ckpt.get("update_idx", 0))
+        curriculum = float(ckpt.get("curriculum", 0.0))
+        best_score = float(ckpt.get("best_score", -1e9))
+        for v in ckpt.get("recent_cleared", []):
+            recent_cleared.append(v)
+        for v in ckpt.get("recent_returns", []):
+            recent_returns.append(v)
+        print(f"[Resume] 続きから再開: step={global_step:,}, update={update_idx}, curriculum={curriculum:.3f}")
+    else:
+        print("[Start] 新規学習を開始します")
+
+    verify_js_parity(agent, repo_root)
+
+    if args.export_only:
+        out_json = save_dir / "weights_latest.json"
+        save_weights_json(agent, out_json, {"global_step": global_step, "curriculum": curriculum})
+        print(f"[Export] 書き出し完了: {out_json}")
+        return
+
+    num_envs = args.num_workers * args.envs_per_worker
+    batch_size = num_envs * args.num_steps
+    assert args.num_steps % args.chunk_len == 0, "num_steps は chunk_len の倍数にしてください"
+    chunks_per_env = args.num_steps // args.chunk_len
+    total_chunks = num_envs * chunks_per_env
+    assert total_chunks % args.num_minibatches == 0, "総チャンク数は num_minibatches で割り切れる必要があります"
+    chunks_per_mb = total_chunks // args.num_minibatches
+
+    worker_js = repo_root / "rl" / "env_worker.js"
+    envs = VecNodeEnv(
+        worker_js=worker_js,
+        num_workers=args.num_workers,
+        envs_per_worker=args.envs_per_worker,
+        seed=args.seed,
+        curriculum=curriculum,
+        max_steps=args.max_ep_steps,
+    )
+
+    try:
+        obs_grid_np, obs_scalar_np = envs.reset_state()
+        next_grid = torch.from_numpy(obs_grid_np).to(device)
+        next_scalar = torch.from_numpy(obs_scalar_np).to(device)
+        next_done = torch.zeros(num_envs, device=device)
+        next_gru_state = torch.zeros((1, num_envs, GRU_HIDDEN), device=device)
+
+        b_grids = torch.zeros((args.num_steps, num_envs, GRID_CHANNELS, MAX_ROWS, MAX_COLS), device=device)
+        b_scalars = torch.zeros((args.num_steps, num_envs, SCALAR_DIM), device=device)
+        b_actions = torch.zeros((args.num_steps, num_envs), dtype=torch.long, device=device)
+        b_logprobs = torch.zeros((args.num_steps, num_envs), device=device)
+        b_rewards = torch.zeros((args.num_steps, num_envs), device=device)
+        b_dones = torch.zeros((args.num_steps, num_envs), device=device)
+        b_values = torch.zeros((args.num_steps, num_envs), device=device)
+        b_hiddens = torch.zeros((args.num_steps, num_envs, GRU_HIDDEN), device=device)
+
+        start_time = time.time()
+        session_start_step = global_step
+
+        while global_step < args.total_timesteps:
+            update_idx += 1
+            frac = min(1.0, global_step / max(1, args.total_timesteps))
+            cur_lr = args.lr * max(0.15, 1.0 - 0.85 * frac)
+            optimizer.param_groups[0]["lr"] = cur_lr
+            cur_ent = args.ent_coef_start + (args.ent_coef_end - args.ent_coef_start) * frac
+
+            for step in range(args.num_steps):
+                global_step += num_envs
+                b_grids[step] = next_grid
+                b_scalars[step] = next_scalar
+                b_dones[step] = next_done
+                b_hiddens[step] = (next_gru_state * (1.0 - next_done).view(1, num_envs, 1)).squeeze(0)
+
+                with torch.no_grad():
+                    action, logprob, _, value, next_gru_state = agent.get_action_and_value(
+                        next_grid, next_scalar, next_gru_state, next_done
+                    )
+                    b_values[step] = value.flatten()
+                b_actions[step] = action
+                b_logprobs[step] = logprob
+
+                ng_np, ns_np, rew_np, term_np, trunc_np, infos = envs.step(action.cpu().numpy())
+                b_rewards[step] = torch.from_numpy(rew_np).to(device)
+                done_np = np.maximum(term_np, trunc_np)
+
+                next_grid = torch.from_numpy(ng_np).to(device)
+                next_scalar = torch.from_numpy(ns_np).to(device)
+                next_done = torch.from_numpy(done_np).to(device)
+
+                for info in infos:
+                    recent_cleared.append(1.0 if info["cleared"] else 0.0)
+                    recent_returns.append(info["epReturn"])
+                    recent_steps.append(info["steps"])
+
+            # GAE (Generalized Advantage Estimation)
+            with torch.no_grad():
+                next_value = agent.get_value(next_grid, next_scalar, next_gru_state, next_done).reshape(1, -1)
+                b_advantages = torch.zeros_like(b_rewards)
+                lastgaelam = 0.0
+                for t in reversed(range(args.num_steps)):
+                    if t == args.num_steps - 1:
+                        nextnonterminal = 1.0 - next_done
+                        nextvalues = next_value[0]
+                    else:
+                        nextnonterminal = 1.0 - b_dones[t + 1]
+                        nextvalues = b_values[t + 1]
+                    delta = b_rewards[t] + args.gamma * nextvalues * nextnonterminal - b_values[t]
+                    lastgaelam = delta + args.gamma * args.gae_lambda * nextnonterminal * lastgaelam
+                    b_advantages[t] = lastgaelam
+                b_returns = b_advantages + b_values
+
+            # チャンク形状 [chunks_per_env, num_envs, chunk_len, ...] -> [total_chunks, chunk_len, ...]
+            def to_chunks(tensor, extra_shape=()):
+                t = tensor.reshape(chunks_per_env, args.chunk_len, num_envs, *extra_shape)
+                t = t.permute(0, 2, 1, *range(3, t.ndim))
+                return t.reshape(total_chunks, args.chunk_len, *extra_shape)
+
+            c_grids = to_chunks(b_grids, (GRID_CHANNELS, MAX_ROWS, MAX_COLS))
+            c_scalars = to_chunks(b_scalars, (SCALAR_DIM,))
+            c_actions = to_chunks(b_actions)
+            c_logprobs = to_chunks(b_logprobs)
+            c_advantages = to_chunks(b_advantages)
+            c_returns = to_chunks(b_returns)
+            c_values = to_chunks(b_values)
+            c_dones = to_chunks(b_dones)
+            c_init_h = b_hiddens.reshape(chunks_per_env, args.chunk_len, num_envs, GRU_HIDDEN)[:, 0].reshape(
+                total_chunks, GRU_HIDDEN
+            )
+
+            chunk_indices = np.arange(total_chunks)
+            pg_losses, v_losses, ent_losses = [], [], []
+
+            for epoch in range(args.update_epochs):
+                np.random.shuffle(chunk_indices)
+                for start in range(0, total_chunks, chunks_per_mb):
+                    mb_idx = chunk_indices[start : start + chunks_per_mb]
+                    # GRUバッチの軸は [chunk_len, chunks_per_mb, ...]
+                    mb_g = c_grids[mb_idx].permute(1, 0, 2, 3, 4).reshape(-1, GRID_CHANNELS, MAX_ROWS, MAX_COLS)
+                    mb_s = c_scalars[mb_idx].permute(1, 0, 2).reshape(-1, SCALAR_DIM)
+                    mb_a = c_actions[mb_idx].permute(1, 0).reshape(-1)
+                    mb_old_lp = c_logprobs[mb_idx].permute(1, 0).reshape(-1)
+                    mb_adv = c_advantages[mb_idx].permute(1, 0).reshape(-1)
+                    mb_ret = c_returns[mb_idx].permute(1, 0).reshape(-1)
+                    mb_old_v = c_values[mb_idx].permute(1, 0).reshape(-1)
+                    mb_d = c_dones[mb_idx].permute(1, 0)
+                    mb_h0 = c_init_h[mb_idx].unsqueeze(0)
+
+                    # 各シーケンス開始点の hidden は既に前ステップの reset 適用済みなので、t=0 の二重リセットはしない
+                    mb_d_seq = mb_d.clone()
+                    mb_d_seq[0] = 0.0
+
+                    _, newlogprob, entropy, newvalue, _ = agent.get_action_and_value(
+                        mb_g, mb_s, mb_h0, mb_d_seq, mb_a
+                    )
+
+                    logratio = newlogprob - mb_old_lp
+                    ratio = logratio.exp()
+                    mb_adv_norm = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
+
+                    pg_loss1 = -mb_adv_norm * ratio
+                    pg_loss2 = -mb_adv_norm * torch.clamp(ratio, 1.0 - args.clip_coef, 1.0 + args.clip_coef)
+                    pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+
+                    newvalue = newvalue.view(-1)
+                    v_loss_unclipped = (newvalue - mb_ret) ** 2
+                    v_clipped = mb_old_v + torch.clamp(newvalue - mb_old_v, -args.clip_coef, args.clip_coef)
+                    v_loss_clipped = (v_clipped - mb_ret) ** 2
+                    v_loss = 0.5 * torch.max(v_loss_unclipped, v_loss_clipped).mean()
+
+                    ent_loss = entropy.mean()
+                    loss = pg_loss - cur_ent * ent_loss + args.vf_coef * v_loss
+
+                    optimizer.zero_grad()
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(agent.parameters(), args.max_grad_norm)
+                    optimizer.step()
+
+                    pg_losses.append(pg_loss.item())
+                    v_losses.append(v_loss.item())
+                    ent_losses.append(ent_loss.item())
+
+            # 適応型カリキュラム更新（クリア率とステップ数からゆっくり難化）
+            clear_rate = float(np.mean(recent_cleared)) if len(recent_cleared) > 0 else 0.0
+            mean_ret = float(np.mean(recent_returns)) if len(recent_returns) > 0 else 0.0
+            mean_ep_len = float(np.mean(recent_steps)) if len(recent_steps) > 0 else 0.0
+
+            target_floor = min(1.0, global_step / max(1, args.curriculum_steps))
+            if len(recent_cleared) >= 30 and clear_rate >= 0.48:
+                curriculum = min(1.0, curriculum + 0.015)
+            elif curriculum < target_floor * 0.7:
+                curriculum = min(1.0, curriculum + 0.005)
+            envs.set_curriculum(curriculum)
+
+            elapsed = max(1e-6, time.time() - start_time)
+            sps = int((global_step - session_start_step) / elapsed)
+            print(
+                f"upd={update_idx:4d} step={global_step:8,d} sps={sps:4d} "
+                f"curr={curriculum:.2f} clr={clear_rate*100:5.1f}% ret={mean_ret:6.2f} "
+                f"len={mean_ep_len:5.0f} pg={np.mean(pg_losses):+.3f} v={np.mean(v_losses):.3f} "
+                f"ent={np.mean(ent_losses):.3f}"
+            )
+
+            # 定期チェックポイント＆重みJSON保存
+            if update_idx % args.save_interval == 0 or global_step >= args.total_timesteps:
+                ckpt = {
+                    "model": agent.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                    "global_step": global_step,
+                    "update_idx": update_idx,
+                    "curriculum": curriculum,
+                    "best_score": best_score,
+                    "recent_cleared": list(recent_cleared),
+                    "recent_returns": list(recent_returns),
+                }
+                latest_pt = save_dir / "latest.pt"
+                tmp_pt = str(latest_pt) + ".tmp"
+                torch.save(ckpt, tmp_pt)
+                os.replace(tmp_pt, latest_pt)
+
+                meta = {
+                    "global_step": global_step,
+                    "curriculum": round(curriculum, 3),
+                    "clear_rate": round(clear_rate, 3),
+                    "mean_return": round(mean_ret, 2),
+                }
+                save_weights_json(agent, save_dir / "weights_latest.json", meta)
+
+                # 高難度・高クリア率の記録更新時にベスト保存
+                eval_score = curriculum * 100.0 + clear_rate * 50.0 + mean_ret * 0.5
+                if len(recent_cleared) >= 40 and eval_score > best_score:
+                    best_score = eval_score
+                    ckpt["best_score"] = best_score
+                    torch.save(ckpt, save_dir / "best.pt")
+                    save_weights_json(agent, save_dir / "weights_best.json", meta)
+                    print(f"  -> [Best 更新] weights_best.json 保存 (score={best_score:.1f})")
+
+    finally:
+        envs.close()
+        print("[Done] 全Nodeワーカーを安全に終了しました。")
+
+
+if __name__ == "__main__":
+    main()
