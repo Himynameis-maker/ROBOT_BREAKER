@@ -139,6 +139,7 @@
     <div class="btn-row">
       <button id="soundBtn" type="button">音ON</button>
       <button id="battleBtn" type="button">バトル</button>
+      <button id="aiToggleBtn" type="button">AI:OFF</button>
       <button id="padConfigBtn" type="button">操作</button>
       <button id="resetBtn" type="button">リセット</button>
       <button id="devToggleBtn" type="button" aria-expanded="false">開発</button>
@@ -189,6 +190,15 @@
       <button class="se-test-btn" type="button" data-se="clear">クリア</button>
       <button class="se-test-btn" type="button" data-se="playerDeathFall">ミス</button>
     </div>
+    <div class="btn-row">
+      <button id="aiLoadBtn" type="button">重みJSON読込</button>
+      <input id="aiWeightFile" type="file" accept=".json,application/json" style="display:none">
+      <select id="aiPolicySelect" aria-label="AI行動方針">
+        <option value="greedy">AI方針: 最善手(確定)</option>
+        <option value="sample">AI方針: やや探索(ランダム混)</option>
+      </select>
+      <span id="aiStatusText" style="font-size:0.75rem;color:#9ba7be;">重み未読込</span>
+    </div>
     <div id="hud" class="hud">読み込み中...</div>
     <div class="hint">
       操作: 擬似スティック ＋ ハンマーボタン（iPhone/マウス） / 矢印・WASD ＋ Space・Z・J（PC）
@@ -234,6 +244,7 @@
   <script src="./data/stages_31_40.js"></script>
   <script src="./data/stages_41_50.js"></script>
   <script src="./src/touch_controller.js"></script>
+  <script src="./src/ai_player.js"></script>
   <script>
     (function () {
       const { RIGHT, LEFT, DOWN, UP, HAMMER, GameWorld, generateBattleStage } = window.BreakerGame;
@@ -276,6 +287,34 @@
       const pauseBtn = document.getElementById("pauseBtn");
       const stepBtn = document.getElementById("stepBtn");
       const hudEl = document.getElementById("hud");
+
+      const aiToggleBtn = document.getElementById("aiToggleBtn");
+      const aiLoadBtn = document.getElementById("aiLoadBtn");
+      const aiWeightFile = document.getElementById("aiWeightFile");
+      const aiPolicySelect = document.getElementById("aiPolicySelect");
+      const aiStatusText = document.getElementById("aiStatusText");
+
+      const BreakerAI = window.BreakerAI || {};
+      const aiController = typeof BreakerAI.AIPlayerController === "function"
+        ? new BreakerAI.AIPlayerController({ greedy: true, temperature: 0.4 })
+        : null;
+      let lastAiActionBits = 0;
+
+      function updateAiUI() {
+        if (!aiController) {
+          aiToggleBtn.disabled = true;
+          return;
+        }
+        const loaded = aiController.hasWeights();
+        const active = loaded && aiController.enabled;
+        aiToggleBtn.textContent = active ? "AI:ON" : "AI:OFF";
+        aiToggleBtn.classList.toggle("active", active);
+        if (!loaded) {
+          aiStatusText.textContent = "重み未読込";
+        } else {
+          aiStatusText.textContent = active ? "重み読込済・稼働中" : "重み読込済・停止中";
+        }
+      }
 
       let world = null;
       let paused = false;
@@ -493,6 +532,10 @@
         resultHammerWaitPrev = (bitsNow & HAMMER) !== 0;
         updateTopBadge();
         applyZoomMode();
+        if (aiController) {
+          aiController.resetEpisode(world);
+          lastAiActionBits = 0;
+        }
         renderer.resetCamera(world);
         renderNow();
       }
@@ -517,7 +560,15 @@
       }
 
       function stepOneFrame() {
-        const bits = currentBits();
+        const manualBits = currentBits();
+        let bits = manualBits;
+        if (aiController && aiController.enabled && aiController.hasWeights() && !manualBits) {
+          bits = aiController.getBitsForFrame(world);
+          lastAiActionBits = bits;
+        } else {
+          lastAiActionBits = 0;
+        }
+
         if (world.battleManager && world.battleManager.resultFinished) {
           const hNow = (bits & HAMMER) !== 0;
           const hEdge = hNow && !resultHammerWaitPrev;
@@ -602,7 +653,9 @@
         const p = world.player;
         const h = world.hunter;
         const ai = world.hunterAI;
-        const inp = currentBits();
+        const inp = (aiController && aiController.enabled && aiController.hasWeights() && !currentBits())
+          ? lastAiActionBits
+          : currentBits();
         const rem = world.countBreakables();
         const doorTotal = world.doors ? world.doors.length : 0;
         const doorOpen = world.doors ? world.doors.filter(d => d.state >= 2).length : 0;
@@ -780,6 +833,68 @@
         renderNow();
         stepBtn.blur();
       });
+
+      if (aiLoadBtn && aiWeightFile) {
+        aiLoadBtn.addEventListener("click", function () {
+          aiWeightFile.value = "";
+          aiWeightFile.click();
+          aiLoadBtn.blur();
+        });
+        aiWeightFile.addEventListener("change", function () {
+          const file = aiWeightFile.files && aiWeightFile.files[0];
+          if (!file || !aiController) return;
+          const reader = new FileReader();
+          reader.onload = function () {
+            try {
+              const json = JSON.parse(String(reader.result || ""));
+              aiController.loadWeights(json);
+              aiController.enabled = true;
+              aiController.resetEpisode(world);
+              updateAiUI();
+            } catch (err) {
+              alert("重みJSONの読み込みに失敗しました: " + err.message);
+            }
+          };
+          reader.readAsText(file);
+        });
+      }
+
+      if (aiToggleBtn) {
+        aiToggleBtn.addEventListener("click", function () {
+          if (!aiController) return;
+          if (!aiController.hasWeights()) {
+            aiWeightFile.value = "";
+            aiWeightFile.click();
+          } else {
+            aiController.enabled = !aiController.enabled;
+            if (aiController.enabled) {
+              aiController.resetEpisode(world);
+            }
+            updateAiUI();
+          }
+          aiToggleBtn.blur();
+        });
+      }
+
+      if (aiPolicySelect) {
+        aiPolicySelect.addEventListener("change", function () {
+          if (aiController) {
+            aiController.greedy = aiPolicySelect.value === "greedy";
+          }
+          aiPolicySelect.blur();
+        });
+      }
+
+      if (aiController && location.protocol !== "file:") {
+        fetch("./weights_best.json").then(r => r.ok ? r.json() : null).then(json => {
+          if (json && json.weights) {
+            aiController.loadWeights(json);
+            updateAiUI();
+          }
+        }).catch(() => {});
+      }
+
+      updateAiUI();
 
       // 固定60fpsループ
       const STEP_MS = 1000 / 60;
