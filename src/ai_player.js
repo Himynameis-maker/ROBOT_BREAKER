@@ -46,7 +46,6 @@
     return st === 3 || st === 4 || st === 5 || st === 8 || st === 9 || st === 10 || st === 11;
   }
 
-  // 報酬計算用の「1エピソード初回踏破」記録のみ（AIの目には渡さない）
   class RewardVisitTracker {
     constructor(rows = 8, cols = 16) {
       this.reset(rows, cols);
@@ -136,7 +135,6 @@
       });
     }
 
-    // グリッド層 0..15（画面そのままの地形・オブジェクト・エフェクト）
     for (let r = 0; r < rows; r++) {
       const isBottom = r === rows - 1;
       for (let xIdx = 0; xIdx < MAX_COLS; xIdx++) {
@@ -163,7 +161,6 @@
           putGrid(7, r, xIdx, (t & 0x07) * 0.2);
         }
 
-        // 壁の残り見た目（ヒビ具合）
         if (t === TILE.WALL_3) putGrid(8, r, xIdx, 1.0);
         else if (t === TILE.WALL_2 || t === 0xa2) putGrid(8, r, xIdx, 2 / 3);
         else if (t === TILE.WALL_1 || t === 0x91 || t === 0xa1) putGrid(8, r, xIdx, 1 / 3);
@@ -211,12 +208,10 @@
       }
     }
 
-    // ch16: プレイヤー位置
     if (pRow >= 0 && pRow < rows) {
       putGrid(16, pRow, CENTER_COL, 1.0);
     }
 
-    // ch17: ハンター位置
     if (world.hunter) {
       const h = world.hunter;
       const hx = colToGridX(h.col);
@@ -226,7 +221,6 @@
       }
     }
 
-    // ch18/19: 表ザコ敵（顔の向き別＋見た目種別）・ch20: 裏ザコ敵
     if (world.enemies && world.enemies.length > 0) {
       for (let i = 0; i < world.enemies.length; i++) {
         const e = world.enemies[i];
@@ -247,7 +241,6 @@
       }
     }
 
-    // ch21/22: 電磁球（向き別・状態）
     if (world.orb && (world.orb.state === 1 || world.orb.state === 2)) {
       const ob = world.orb;
       const obCol = world.wrapCol(Math.floor(world.wrapX(ob.x + 8) / 16));
@@ -259,7 +252,6 @@
       }
     }
 
-    // スカラー特徴ベクトル (SCALAR_DIM = 30, アシスト情報ゼロ)
     scalar[0] = (p.x & 0x0f) / 15.0;
     scalar[1] = (p.y & 0x1f) / 31.0;
     scalar[2] = p.facing === RIGHT ? 1.0 : -1.0;
@@ -286,7 +278,6 @@
     return { grid, scalar };
   }
 
-  // 操作不能硬直（ハンマー21F・スタン19F・落下等）中はまとめ進行する（Semi-MDP）
   function stepWorldActionBatch(world, actionIdx, tracker, maxSkip = MAX_FRAME_SKIP) {
     const act = Math.max(0, Math.min(NUM_ACTIONS - 1, actionIdx | 0));
     const p = world.player;
@@ -451,6 +442,36 @@
     return nextH;
   }
 
+  function extractCenterFovea(c2Data, grid) {
+    // ch16 の CENTER_COL から現在のプレイヤー行 pRow を特定
+    let pRow = 0;
+    let bestVal = -1;
+    const plane = MAX_ROWS * MAX_COLS;
+    const ch16Base = 16 * plane;
+    for (let r = 0; r < MAX_ROWS; r++) {
+      const v = grid[ch16Base + r * MAX_COLS + CENTER_COL];
+      if (v > bestVal) {
+        bestVal = v;
+        pRow = r;
+      }
+    }
+
+    // 縮小前の高解像度特徴 [48, 10, 24] から周囲 3x5 マスをそのまま切り出す
+    const fovea = new Float32Array(48 * 3 * 5);
+    let idx = 0;
+    for (let ch = 0; ch < 48; ch++) {
+      const chBase = ch * plane;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ry = pRow + dy;
+        for (let dx = -2; dx <= 2; dx++) {
+          const cx = CENTER_COL + dx;
+          fovea[idx++] = (ry >= 0 && ry < MAX_ROWS) ? c2Data[chBase + ry * MAX_COLS + cx] : 0;
+        }
+      }
+    }
+    return fovea;
+  }
+
   class ActorGRUNet {
     constructor(weightsJson) {
       this.loaded = false;
@@ -472,7 +493,8 @@
         conv1_w: toF32(src.conv1_w), conv1_b: toF32(src.conv1_b),
         conv2_w: toF32(src.conv2_w), conv2_b: toF32(src.conv2_b),
         conv3_w: toF32(src.conv3_w), conv3_b: toF32(src.conv3_b),
-        fc_grid_w: toF32(src.fc_grid_w), fc_grid_b: toF32(src.fc_grid_b),
+        fc_global_w: toF32(src.fc_global_w), fc_global_b: toF32(src.fc_global_b),
+        fc_center_w: toF32(src.fc_center_w), fc_center_b: toF32(src.fc_center_b),
         fc_scalar_w: toF32(src.fc_scalar_w), fc_scalar_b: toF32(src.fc_scalar_b),
         fc_fuse_w: toF32(src.fc_fuse_w), fc_fuse_b: toF32(src.fc_fuse_b),
         gru_w_ih: toF32(src.gru_w_ih), gru_w_hh: toF32(src.gru_w_hh),
@@ -493,17 +515,20 @@
       }
       const w = this.w;
       const c1 = conv2dRelu(grid, GRID_CHANNELS, MAX_ROWS, MAX_COLS, w.conv1_w, w.conv1_b, 32, 3, 1, 1);
-      const c2 = conv2dRelu(c1.data, 32, c1.h, c1.w, w.conv2_w, w.conv2_b, 48, 3, 2, 1);
-      const c3 = conv2dRelu(c2.data, 48, c2.h, c2.w, w.conv3_w, w.conv3_b, 64, 3, 2, 1);
+      const c2 = conv2dRelu(c1.data, 32, c1.h, c1.w, w.conv2_w, w.conv2_b, 48, 3, 1, 1);
+      const c3 = conv2dRelu(c2.data, 48, c2.h, c2.w, w.conv3_w, w.conv3_b, 32, 3, 2, 1);
 
-      const gridFeat = linear(c3.data, 64 * c3.h * c3.w, w.fc_grid_w, w.fc_grid_b, 192, true);
+      const fovea = extractCenterFovea(c2.data, grid);
+      const globalFeat = linear(c3.data, 32 * c3.h * c3.w, w.fc_global_w, w.fc_global_b, 128, true);
+      const centerFeat = linear(fovea, 48 * 3 * 5, w.fc_center_w, w.fc_center_b, 96, true);
       const scalarFeat = linear(scalar, SCALAR_DIM, w.fc_scalar_w, w.fc_scalar_b, 64, true);
 
-      const cat = new Float32Array(256);
-      cat.set(gridFeat, 0);
-      cat.set(scalarFeat, 192);
+      const cat = new Float32Array(288);
+      cat.set(globalFeat, 0);
+      cat.set(centerFeat, 128);
+      cat.set(scalarFeat, 224);
 
-      const fused = linear(cat, 256, w.fc_fuse_w, w.fc_fuse_b, 256, true);
+      const fused = linear(cat, 288, w.fc_fuse_w, w.fc_fuse_b, 256, true);
       this.h = gruCellStep(fused, this.h, 256, this.hidDim, w.gru_w_ih, w.gru_w_hh, w.gru_b_ih, w.gru_b_hh);
       const logits = linear(this.h, this.hidDim, w.actor_w, w.actor_b, NUM_ACTIONS, false);
 
