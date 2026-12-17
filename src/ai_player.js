@@ -22,16 +22,18 @@
     isSameLadderType,
     isHoleTile,
     isFallHoleTile,
+    isSolidDrum,
     isEdgeSafeCol
   } = G;
 
   const MAX_ROWS = 10;
   const MAX_COLS = 24;
   const CENTER_COL = 12;
-  const GRID_CHANNELS = 23;
+  const GRID_CHANNELS = 26;
   const SCALAR_DIM = 42;
   const NUM_ACTIONS = 6; // 0:NOOP, 1:RIGHT, 2:LEFT, 3:DOWN, 4:UP, 5:HAMMER
   const MAX_FRAME_SKIP = 4;
+  const HARD_MAX_SUBFRAMES = 96;
 
   const ACTION_TO_BITS = [0, RIGHT, LEFT, DOWN, UP, HAMMER];
   const ACTION_NAMES = ["NOOP", "RIGHT", "LEFT", "DOWN", "UP", "HAMMER"];
@@ -40,6 +42,10 @@
   // 5(落下), 6(連続はしご切替), 8(横飛び穴落ち遷移), 9(横飛びハシゴ移り遷移),
   // 10(被弾跳ね落下), 11(着地スタン), 12(空飛ぶシューズ飛行・滞空), 15/16(ドラム缶捕獲・閉じ込め)
   const STATE_SLOTS = [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12];
+
+  function isUncontrollableState(st) {
+    return st === 3 || st === 4 || st === 5 || st === 8 || st === 9 || st === 10 || st === 11;
+  }
 
   class VisitTracker {
     constructor(rows = 8, cols = 16) {
@@ -50,6 +56,7 @@
       this.rows = rows || 8;
       this.cols = cols || 16;
       this.counts = new Uint16Array(this.rows * this.cols);
+      this.obsHeat = new Float32Array(this.rows * this.cols);
       this.totalVisited = 0;
     }
 
@@ -61,6 +68,7 @@
       if (prev < 65535) {
         this.counts[idx] = prev + 1;
       }
+      this.obsHeat[idx] = Math.min(1.0, this.obsHeat[idx] + 0.35);
       if (prev === 0) {
         this.totalVisited += 1;
         return true;
@@ -68,11 +76,17 @@
       return false;
     }
 
+    // 目標達成（壁破壊完了・鍵・靴・鉄柱落下）時にAIの目用メモリを少し薄めて引き返しやすくする
+    decayObs(factor = 0.45) {
+      for (let i = 0; i < this.obsHeat.length; i++) {
+        this.obsHeat[i] *= factor;
+      }
+    }
+
     getNorm(row, col) {
       if (row < 0 || row >= this.rows) return 0;
       const wc = ((col % this.cols) + this.cols) % this.cols;
-      const c = this.counts[row * this.cols + wc];
-      return c === 0 ? 0 : Math.min(1.0, 0.25 + c * 0.15);
+      return this.obsHeat[row * this.cols + wc];
     }
   }
 
@@ -86,6 +100,18 @@
       return true;
     }
     return false;
+  }
+
+  function canWalkHorizFromPlayerCell(world, p, dirBit) {
+    const targetCol = world.wrapCol(p.col + (dirBit === RIGHT ? 1 : -1));
+    const t = world.getTile(p.row, targetCol);
+    if (p.flag & 2) {
+      if (isLadderTile(t)) {
+        return p.row < world.rows - 1 && isSameLadderType(t, world.getTile(p.row + 1, targetCol));
+      }
+      return isHoleTile(t);
+    }
+    return !isSolidDrum(t);
   }
 
   function encodeObservation(world, tracker, stepRatio = 0) {
@@ -104,6 +130,20 @@
     const putGrid = (ch, r, xIdx, val) => {
       if (val === 0) return;
       grid[ch * planeSize + r * MAX_COLS + xIdx] = val;
+    };
+
+    const maxGrid = (ch, r, xIdx, val) => {
+      if (xIdx < 0 || xIdx >= MAX_COLS || r < 0 || r >= MAX_ROWS) return;
+      const idx = ch * planeSize + r * MAX_COLS + xIdx;
+      if (val > grid[idx]) grid[idx] = val;
+    };
+
+    const colToGridX = (col) => {
+      let dc = col - pCol;
+      if (dc > maxDc) dc -= cols;
+      if (dc < minDc) dc += cols;
+      if (dc < minDc || dc > maxDc) return -1;
+      return dc + CENTER_COL;
     };
 
     const timedBombMap = new Map();
@@ -127,7 +167,7 @@
           if (ex.indiscriminate || !ex.byPlayer || ex.age >= 17) {
             danger = 1.0;
           } else {
-            danger = 0.35; // まもなく無差別判定になる警告
+            danger = 0.35;
           }
         } else if (ex.kind === "wall" && !ex.byPlayer && ex.age < COLLAPSE_HIT_FRAMES) {
           danger = 0.9;
@@ -147,36 +187,14 @@
     }
 
     let remainTargets = 0;
-    let nearestTargetDist = 1e9;
-    let nearestTargetDx = 0;
-    let nearestTargetDy = 0;
-    const halfCols = cols / 2;
-
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
-        const t = world.getTile(r, c);
-        if (isClearTargetTile(t)) {
-          remainTargets += 1;
-          let dx = c - pCol;
-          if (dx > halfCols) dx -= cols;
-          if (dx < -halfCols) dx += cols;
-          const dy = r - pRow;
-          const dist = Math.abs(dx) + Math.abs(dy) * 1.6;
-          if (dist < nearestTargetDist) {
-            nearestTargetDist = dist;
-            nearestTargetDx = dx;
-            nearestTargetDy = dy;
-          }
-        }
+        if (isClearTargetTile(world.getTile(r, c))) remainTargets += 1;
       }
     }
-
     if (world.fallingPillars && world.fallingPillars.length > 0) {
       for (let i = 0; i < world.fallingPillars.length; i++) {
-        const fp = world.fallingPillars[i];
-        if (isClearTargetTile(fp.payloadTile)) {
-          remainTargets += 1;
-        }
+        if (isClearTargetTile(world.fallingPillars[i].payloadTile)) remainTargets += 1;
       }
     }
 
@@ -190,7 +208,7 @@
         const c = world.wrapCol(pCol + dc);
         const t = world.getTile(r, c);
 
-        putGrid(0, r, xIdx, 1.0); // 有効マップ内
+        putGrid(0, r, xIdx, 1.0);
         if (isEdgeSafeCol(c, cols)) putGrid(1, r, xIdx, 1.0);
         if (isBottom) putGrid(2, r, xIdx, 1.0);
         if (t === TILE.DRUM || t === TILE.DRUM_FALLING) putGrid(3, r, xIdx, 1.0);
@@ -207,11 +225,8 @@
           putGrid(7, r, xIdx, (t & 0x07) * 0.2);
         }
 
-        if (isClearTargetTile(t)) {
-          putGrid(8, r, xIdx, 1.0);
-        }
+        if (isClearTargetTile(t)) putGrid(8, r, xIdx, 1.0);
 
-        // 壊せる壁＆壊せるハシゴの残り打数 (1/3..3/3)
         if (t === TILE.WALL_3) putGrid(9, r, xIdx, 1.0);
         else if (t === TILE.WALL_2 || t === 0xa2) putGrid(9, r, xIdx, 2 / 3);
         else if (t === TILE.WALL_1 || t === 0x91 || t === 0xa1 || t === TILE.BREAK_LADDER) putGrid(9, r, xIdx, 1 / 3);
@@ -234,9 +249,7 @@
           putGrid(13, r, xIdx, 1.0);
         } else if (isDoorOpeningTile(t)) {
           putGrid(13, r, xIdx, 0.8);
-          if ((t & 0x08) !== 0) {
-            putGrid(16, r, xIdx, 0.85); // ハンター側ドア開け危険
-          }
+          if ((t & 0x08) !== 0) putGrid(16, r, xIdx, 0.85);
         } else if (t === TILE.DOOR_OPEN || t === TILE.DOOR_CLOSING_1 || t === TILE.DOOR_CLOSING_2) {
           putGrid(13, r, xIdx, 0.4);
         }
@@ -249,35 +262,19 @@
         }
 
         const hz = hazardMap[r * cols + c];
-        if (hz > 0) {
-          putGrid(16, r, xIdx, Math.max(grid[16 * planeSize + r * MAX_COLS + xIdx], hz));
-        }
+        if (hz > 0) maxGrid(16, r, xIdx, hz);
 
         if (isCrumblingLadderTile(t)) {
           const info = world.getCrumblingInfo(r, c);
           const stage = info ? info.stage : (t & 0x07);
           const byPl = info ? !!info.byPlayer : true;
-          if (!byPl && stage >= 2) {
-            putGrid(16, r, xIdx, Math.max(grid[16 * planeSize + r * MAX_COLS + xIdx], 0.85));
-          } else if (stage <= 2 && r < rows - 1 && isCrumblingLadderTile(world.getTile(r + 1, c))) {
-            putGrid(16, r, xIdx, Math.max(grid[16 * planeSize + r * MAX_COLS + xIdx], 0.9));
-          }
+          if (!byPl && stage >= 2) maxGrid(16, r, xIdx, 0.85);
+          else if (stage <= 2 && r < rows - 1 && isCrumblingLadderTile(world.getTile(r + 1, c))) maxGrid(16, r, xIdx, 0.9);
         }
 
-        if (tracker) {
-          putGrid(22, r, xIdx, tracker.getNorm(r, c));
-        }
+        if (tracker) putGrid(22, r, xIdx, tracker.getNorm(r, c));
       }
     }
-
-    // 動的キャラをグリッド座標へ写像するヘルパー
-    const colToGridX = (col) => {
-      let dc = col - pCol;
-      if (dc > maxDc) dc -= cols;
-      if (dc < minDc) dc += cols;
-      if (dc < minDc || dc > maxDc) return -1;
-      return dc + CENTER_COL;
-    };
 
     // ch17: プレイヤー位置
     if (pRow >= 0 && pRow < rows) {
@@ -296,33 +293,59 @@
       }
     }
 
-    // ch19: 表ザコ敵, ch20: 裏ザコ敵 & 最寄り危険敵距離
-    let nearestEnemyDist = 1.0;
+    // ch19: 表ザコ敵, ch20: 裏ザコ敵, ch23: 右向き表敵軌道, ch24: 左向き表敵軌道
+    let enemyDangerImmediate = 0.0;
     if (world.enemies && world.enemies.length > 0) {
-      const halfW = world.worldWidth / 2;
+      const halfCols = cols / 2;
       for (let i = 0; i < world.enemies.length; i++) {
         const e = world.enemies[i];
         const ex = colToGridX(e.col);
         const er = Math.max(0, Math.min(rows - 1, e.row));
         const inactive = e.state === 4 || e.state === 10 || e.state === 13 || e.state === 15 || e.state === 16;
-        if (ex >= 0) {
-          if (e.isBack) {
-            putGrid(20, er, ex, Math.max(grid[20 * planeSize + er * MAX_COLS + ex], inactive ? 0.4 : 1.0));
-          } else {
-            putGrid(19, er, ex, Math.max(grid[19 * planeSize + er * MAX_COLS + ex], inactive ? 0.25 : 1.0));
-          }
+
+        if (e.isBack) {
+          if (ex >= 0) maxGrid(20, er, ex, inactive ? 0.4 : 1.0);
+          continue;
         }
-        if (!e.isBack && !inactive && !world.allBackStop) {
-          let dxPx = Math.abs(e.x - p.x);
-          if (dxPx > halfW) dxPx = world.worldWidth - dxPx;
-          const dyPx = Math.abs(e.y - p.y);
-          const normDist = Math.min(1.0, (dxPx / 16 + dyPx / 16) / 16.0);
-          if (normDist < nearestEnemyDist) nearestEnemyDist = normDist;
+
+        if (ex >= 0) maxGrid(19, er, ex, inactive ? 0.25 : 1.0);
+
+        if (!inactive && !world.allBackStop) {
+          const eFacing = (e.facing || e.dir) & (LEFT | RIGHT);
+          const isRight = eFacing === RIGHT;
+          const stepCol = isRight ? 1 : -1;
+          const trailCh = isRight ? 23 : 24;
+
+          let mask = e.speedMask != null ? e.speedMask : 0x25;
+          let ones = 0;
+          for (let b = 0; b < 8; b++) { ones += (mask & 1); mask >>>= 1; }
+          const spdWeight = 0.5 + 0.5 * (ones / 8.0); // 0.68..1.0
+
+          if (ex >= 0) maxGrid(trailCh, er, ex, spdWeight);
+          for (let ahead = 1; ahead <= 2; ahead++) {
+            const ac = world.wrapCol(e.col + stepCol * ahead);
+            if (isSolidDrum(world.getTile(er, ac))) break;
+            const ax = colToGridX(ac);
+            if (ax >= 0) {
+              maxGrid(trailCh, er, ax, spdWeight * (ahead === 1 ? 0.65 : 0.35));
+            }
+          }
+
+          // 同段3マス以内でプレイヤーに向かって近づいてきているか
+          if (er === pRow) {
+            let dx = e.col - pCol;
+            if (dx > halfCols) dx -= cols;
+            if (dx < -halfCols) dx += cols;
+            const approaching = (dx > 0 && !isRight) || (dx < 0 && isRight) || dx === 0;
+            if (approaching && Math.abs(dx) <= 3) {
+              enemyDangerImmediate = Math.max(enemyDangerImmediate, 1.0 - Math.abs(dx) * 0.25);
+            }
+          }
         }
       }
     }
 
-    // ch21: 電磁球 (ORB)
+    // ch21: 電磁球位置, ch25: 電磁球進行軌道
     let orbSameRow = 0.0;
     let orbRelX = 0.0;
     if (world.orb && (world.orb.state === 1 || world.orb.state === 2)) {
@@ -333,16 +356,35 @@
       if (ox >= 0) {
         putGrid(21, obRow, ox, ob.state === 2 ? 1.0 : 0.5);
       }
+
+      const obStep = ob.dir === LEFT ? -1 : 1;
+      for (let ahead = 0; ahead <= 5; ahead++) {
+        const ac = obCol + obStep * ahead;
+        if (ac < 0 || ac >= cols) break;
+        const ax = colToGridX(ac);
+        if (ax >= 0) {
+          const w = ob.state === 2 ? Math.max(0.25, 1.0 - ahead * 0.14) : Math.max(0.15, 0.5 - ahead * 0.06);
+          maxGrid(25, obRow, ax, w);
+        }
+      }
+
       if (obRow === pRow) {
         orbSameRow = ob.state === 2 ? 1.0 : 0.5;
+        if (ob.state === 2) {
+          const dist = Math.abs(obCol - pCol);
+          if ((obCol < pCol && obStep > 0 || obCol > pCol && obStep < 0 || obCol === pCol) && dist <= 4) {
+            enemyDangerImmediate = 1.0;
+          }
+        }
       }
+      const halfCols = cols / 2;
       let dx = obCol - pCol;
       if (dx > halfCols) dx -= cols;
       if (dx < -halfCols) dx += cols;
       orbRelX = Math.max(-1.0, Math.min(1.0, dx / 12.0));
     }
 
-    // スカラー特徴ベクトル (SCALAR_DIM = 42)
+    // スカラー特徴ベクトル (SCALAR_DIM = 42, 目標方角チートは完全撤廃)
     scalar[0] = (p.x & 0x0f) / 15.0;
     scalar[1] = (p.y & 0x1f) / 31.0;
     scalar[2] = p.facing === RIGHT ? 1.0 : -1.0;
@@ -356,11 +398,7 @@
         break;
       }
     }
-    if (p.state === 15 || p.state === 16) {
-      scalar[18] = 1.0;
-    } else {
-      scalar[18] = 0.0;
-    }
+    scalar[18] = (p.state === 15 || p.state === 16) ? 1.0 : 0.0;
 
     scalar[19] = (p.flag & 2) ? 1.0 : 0.0;
     scalar[20] = p.hasFlyingShoes ? 1.0 : 0.0;
@@ -393,9 +431,9 @@
     scalar[33] = world.allBackStop ? 1.0 : 0.0;
     scalar[34] = world.hunter ? 1.0 : 0.0;
     scalar[35] = hunterDisabled;
-    scalar[36] = remainTargets > 0 ? Math.max(-1.0, Math.min(1.0, nearestTargetDx / 12.0)) : 0.0;
-    scalar[37] = remainTargets > 0 ? Math.max(-1.0, Math.min(1.0, nearestTargetDy / 9.0)) : 0.0;
-    scalar[38] = nearestEnemyDist;
+    scalar[36] = canWalkHorizFromPlayerCell(world, p, RIGHT) ? 1.0 : 0.0;
+    scalar[37] = canWalkHorizFromPlayerCell(world, p, LEFT) ? 1.0 : 0.0;
+    scalar[38] = enemyDangerImmediate;
     scalar[39] = orbSameRow;
     scalar[40] = orbRelX;
     scalar[41] = Math.max(0.0, Math.min(1.0, stepRatio));
@@ -403,60 +441,81 @@
     return { grid, scalar };
   }
 
-  // Node側・ブラウザ側の両方から「同じ1フレーム境界ルール」で進行するためのヘルパー
-  function shouldBreakStepEarly(prevState, world) {
-    const p = world.player;
-    if (world.stageCleared || world.playerDead || world.tryAgainActive || p.state === 16) {
-      return true;
-    }
-    // 連続ハシゴ下り途中の床降り 1F 窓（State 6 -> State 2 prom >= 31）
-    if (prevState === 6 && p.state === 2 && p.prom >= 31) {
-      return true;
-    }
-    // 硬直・遷移状態から操作可能な State 0(待機状態) へ戻った瞬間
-    if (prevState !== 0 && prevState !== 1 && p.state === 0) {
-      return true;
-    }
-    return false;
-  }
-
+  // Semi-MDP ステップ実行：ハンマー硬直(21F)やスタン(19F)・落下等の操作不能状態中は行動を聞かず完了まで進める
   function stepWorldActionBatch(world, actionIdx, tracker, maxSkip = MAX_FRAME_SKIP) {
     const act = Math.max(0, Math.min(NUM_ACTIONS - 1, actionIdx | 0));
+    const p = world.player;
+
+    let wastedHammer = false;
+    if (act === 5) {
+      const curTile = world.getTile(p.row, p.col);
+      const belowTile = p.row < world.rows - 1 ? world.getTile(p.row + 1, p.col) : TILE.EMPTY;
+      const onContLadder = isLadderTile(curTile) && curTile !== TILE.SAND_LADDER &&
+        p.row < world.rows - 1 && isSameLadderType(curTile, belowTile);
+      const canHitHere = !isUncontrollableState(p.state) && p.state !== 12 && !onContLadder && isBreakableTile(curTile);
+      if (!canHitHere) {
+        wastedHammer = true;
+      }
+    }
+
     let frames = 0;
     let newlyVisited = 0;
     let knockedDownCount = 0;
+    let enteredUncontrollable = isUncontrollableState(p.state);
     let sawHammerReset = false;
+    let hammerFired = false;
 
-    for (let i = 0; i < maxSkip; i++) {
-      let bits = ACTION_TO_BITS[act];
-      if (act === 5) {
-        if (world.player.prevHammer && !sawHammerReset) {
-          bits = 0; // 前回押しっぱなしが残っていれば一度離す
-          sawHammerReset = true;
-        } else if (i > 0 && !sawHammerReset) {
-          bits = 0; // 最初の1Fのみハンマーを入力する
-        } else if (i > 1) {
-          bits = 0;
+    for (let i = 0; i < HARD_MAX_SUBFRAMES; i++) {
+      let bits = 0;
+      if (!isUncontrollableState(p.state)) {
+        if (act === 5) {
+          if (!hammerFired) {
+            if (p.prevHammer && !sawHammerReset) {
+              bits = 0;
+              sawHammerReset = true;
+            } else {
+              bits = HAMMER;
+              hammerFired = true;
+            }
+          }
+        } else if (i < maxSkip) {
+          bits = ACTION_TO_BITS[act];
         }
       }
 
-      const prevState = world.player.state;
+      const prevState = p.state;
       world.step(bits);
       frames += 1;
 
-      if (prevState !== 10 && world.player.state === 10) {
+      if (prevState !== 10 && p.state === 10) {
         knockedDownCount += 1;
       }
-      if (tracker && world.player.state !== 15 && world.player.state !== 16) {
-        if (tracker.mark(world.player.row, world.player.col)) {
+      if (tracker && p.state !== 15 && p.state !== 16) {
+        if (tracker.mark(p.row, p.col)) {
           newlyVisited += 1;
         }
       }
 
-      if (i < maxSkip - 1 && shouldBreakStepEarly(prevState, world)) {
+      if (world.stageCleared || world.playerDead || world.tryAgainActive || p.state === 16) {
         break;
       }
-      if (world.stageCleared || world.playerDead || world.tryAgainActive || world.player.state === 16) {
+
+      if (isUncontrollableState(p.state)) {
+        enteredUncontrollable = true;
+        continue;
+      }
+
+      // 操作可能状態にいる/戻った
+      if (enteredUncontrollable) {
+        break; // ハンマー硬直・スタン・落下が終わった瞬間
+      }
+      if (prevState === 6 && p.state === 2 && p.prom >= 31) {
+        break; // 連続ハシゴ下り途中の床降り 1F 窓
+      }
+      if (act === 5 && hammerFired) {
+        break; // 連続ハシゴ上などでハンマー不発時は長居せず次へ
+      }
+      if (i + 1 >= maxSkip) {
         break;
       }
     }
@@ -465,11 +524,11 @@
       frames,
       newlyVisited,
       knockedDownCount,
-      done: !!(world.stageCleared || world.playerDead || world.tryAgainActive || world.player.state === 16)
+      wastedHammer,
+      done: !!(world.stageCleared || world.playerDead || world.tryAgainActive || p.state === 16)
     };
   }
 
-  // 純粋JSニューラルネット推論器（PyTorch Actor-GRU と厳密互換）
   function toF32(arr) {
     if (!arr) return null;
     return arr instanceof Float32Array ? arr : new Float32Array(arr);
@@ -487,13 +546,11 @@
       const bVal = bias[oc];
       const wBaseOc = oc * wPerOut;
       const outBaseOc = oc * outPlane;
-
       for (let oy = 0; oy < outH; oy++) {
         const iyBase = oy * stride - pad;
         for (let ox = 0; ox < outW; ox++) {
           const ixBase = ox * stride - pad;
           let sum = bVal;
-
           for (let ic = 0; ic < inC; ic++) {
             const inBaseIc = ic * inPlane;
             const wBaseIc = wBaseOc + ic * kSize * kSize;
@@ -538,7 +595,6 @@
     return z / (1 + z);
   }
 
-  // PyTorch nn.GRU ゲート順序 (r, z, n) 厳密準拠
   function gruCellStep(x, h, inDim, hidDim, wIh, wHh, bIh, bHh) {
     const gi = new Float32Array(3 * hidDim);
     const gh = new Float32Array(3 * hidDim);
@@ -546,16 +602,12 @@
     for (let row = 0; row < 3 * hidDim; row++) {
       let sumI = bIh[row];
       const wIBase = row * inDim;
-      for (let i = 0; i < inDim; i++) {
-        sumI += x[i] * wIh[wIBase + i];
-      }
+      for (let i = 0; i < inDim; i++) sumI += x[i] * wIh[wIBase + i];
       gi[row] = sumI;
 
       let sumH = bHh[row];
       const wHBase = row * hidDim;
-      for (let j = 0; j < hidDim; j++) {
-        sumH += h[j] * wHh[wHBase + j];
-      }
+      for (let j = 0; j < hidDim; j++) sumH += h[j] * wHh[wHBase + j];
       gh[row] = sumH;
     }
 
@@ -576,15 +628,13 @@
       this.hidDim = 192;
       this.h = new Float32Array(this.hidDim);
       this.w = null;
-      if (weightsJson) {
-        this.load(weightsJson);
-      }
+      if (weightsJson) this.load(weightsJson);
     }
 
     load(json) {
       const obj = typeof json === "string" ? JSON.parse(json) : json;
       if (!obj || !obj.weights) {
-        throw new Error("重みJSONの形式が正しくありません（weights が見つかりません）");
+        throw new Error("重みJSONの形式が正しくありません");
       }
       const src = obj.weights;
       const arch = obj.arch || {};
@@ -630,9 +680,7 @@
 
       const temp = options.temperature != null ? Math.max(0.05, options.temperature) : 1.0;
       let maxL = -Infinity;
-      for (let i = 0; i < NUM_ACTIONS; i++) {
-        if (logits[i] > maxL) maxL = logits[i];
-      }
+      for (let i = 0; i < NUM_ACTIONS; i++) if (logits[i] > maxL) maxL = logits[i];
       const probs = new Float32Array(NUM_ACTIONS);
       let sumExp = 0;
       for (let i = 0; i < NUM_ACTIONS; i++) {
@@ -640,31 +688,22 @@
         probs[i] = e;
         sumExp += e;
       }
-      for (let i = 0; i < NUM_ACTIONS; i++) {
-        probs[i] /= sumExp;
-      }
+      for (let i = 0; i < NUM_ACTIONS; i++) probs[i] /= sumExp;
 
       let action = 0;
       if (options.greedy) {
         let best = -Infinity;
         for (let i = 0; i < NUM_ACTIONS; i++) {
-          if (logits[i] > best) {
-            best = logits[i];
-            action = i;
-          }
+          if (logits[i] > best) { best = logits[i]; action = i; }
         }
       } else {
         const r = Math.random();
         let acc = 0;
         for (let i = 0; i < NUM_ACTIONS; i++) {
           acc += probs[i];
-          if (r <= acc || i === NUM_ACTIONS - 1) {
-            action = i;
-            break;
-          }
+          if (r <= acc || i === NUM_ACTIONS - 1) { action = i; break; }
         }
       }
-
       return { action, logits, probs };
     }
   }
@@ -683,6 +722,8 @@
       this._subFrame = 0;
       this._prevState = 0;
       this._sawHammerReset = false;
+      this._hammerFired = false;
+      this._prevBreakables = 0;
       this._stepCount = 0;
       this.lastAction = 0;
     }
@@ -702,21 +743,23 @@
       if (world) {
         this.tracker.reset(world.rows, world.cols);
         this.tracker.mark(world.player.row, world.player.col);
+        this._prevBreakables = typeof world.countBreakables === "function" ? world.countBreakables() : 0;
+      } else {
+        this._prevBreakables = 0;
       }
       this.net.resetHidden();
       this._pendingAction = 0;
       this._subFrame = 0;
       this._prevState = world ? world.player.state : 0;
       this._sawHammerReset = false;
+      this._hammerFired = false;
       this._stepCount = 0;
       this.lastAction = 0;
     }
 
-    // index.html の 60fps ループから毎フレーム呼ばれ、現在フレームの inputBits を返す
     getBitsForFrame(world) {
-      if (!this.enabled || !this.net.loaded || !world) {
-        return 0;
-      }
+      if (!this.enabled || !this.net.loaded || !world) return 0;
+
       if (world !== this._boundWorld || world.f < this._lastWorldF) {
         this.resetEpisode(world);
       }
@@ -726,14 +769,32 @@
         return 0;
       }
 
-      // 前フレーム完了後の早期区切りや 4フレーム到達をチェックし、次の判断タイミングなら推論
+      const p = world.player;
+      const curBreak = typeof world.countBreakables === "function" ? world.countBreakables() : 0;
+      if (curBreak < this._prevBreakables) {
+        this.tracker.decayObs(0.45);
+        this._prevBreakables = curBreak;
+      }
+
+      // 操作不能硬直中は一切入力せず、復帰した瞬間に推論する（学習時 Semi-MDP と完全同期）
+      if (isUncontrollableState(p.state)) {
+        if (p.state !== 15 && p.state !== 16) {
+          this.tracker.mark(p.row, p.col);
+        }
+        this._prevState = p.state;
+        this._subFrame = MAX_FRAME_SKIP; // 復帰フレームで即推論させる
+        this._lastWorldF = world.f;
+        return 0;
+      }
+
       const needDecision = this._subFrame === 0 ||
         this._subFrame >= MAX_FRAME_SKIP ||
-        shouldBreakStepEarly(this._prevState, world);
+        (this._prevState === 6 && p.state === 2 && p.prom >= 31) ||
+        (this._pendingAction === 5 && this._hammerFired);
 
       if (needDecision) {
-        if (world.player.state !== 15 && world.player.state !== 16) {
-          this.tracker.mark(world.player.row, world.player.col);
+        if (p.state !== 15 && p.state !== 16) {
+          this.tracker.mark(p.row, p.col);
         }
         const obs = encodeObservation(world, this.tracker, this._stepCount / this.maxEpisodeSteps);
         const res = this.net.forward(obs.grid, obs.scalar, {
@@ -744,22 +805,26 @@
         this.lastAction = res.action;
         this._subFrame = 0;
         this._sawHammerReset = false;
+        this._hammerFired = false;
         this._stepCount += 1;
       }
 
-      let bits = ACTION_TO_BITS[this._pendingAction] || 0;
+      let bits = 0;
       if (this._pendingAction === 5) {
-        if (world.player.prevHammer && !this._sawHammerReset) {
-          bits = 0;
-          this._sawHammerReset = true;
-        } else if (this._subFrame > 0 && !this._sawHammerReset) {
-          bits = 0;
-        } else if (this._subFrame > 1) {
-          bits = 0;
+        if (!this._hammerFired) {
+          if (p.prevHammer && !this._sawHammerReset) {
+            bits = 0;
+            this._sawHammerReset = true;
+          } else {
+            bits = HAMMER;
+            this._hammerFired = true;
+          }
         }
+      } else {
+        bits = ACTION_TO_BITS[this._pendingAction] || 0;
       }
 
-      this._prevState = world.player.state;
+      this._prevState = p.state;
       this._subFrame += 1;
       this._lastWorldF = world.f;
       return bits;
@@ -776,9 +841,9 @@
     MAX_FRAME_SKIP,
     ACTION_TO_BITS,
     ACTION_NAMES,
+    isUncontrollableState,
     VisitTracker,
     encodeObservation,
-    shouldBreakStepEarly,
     stepWorldActionBatch,
     ActorGRUNet,
     AIPlayerController
