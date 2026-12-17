@@ -115,8 +115,7 @@ class EnvSlot {
     this.actionCounts[act] += 1;
     if (res.wastedHammer) this.wasteHammerCount += 1;
 
-    // 進んだ実フレーム数に応じた自然な時間経過コスト（硬直21Fなら約5倍の時間消費が反映される）
-    let reward = -0.005 * (res.frames / AI.MAX_FRAME_SKIP);
+    let reward = -0.004 * (res.frames / AI.MAX_FRAME_SKIP);
 
     const curStat = calcTargetHP(w);
     const hpDrop = Math.max(0, this.prevHP - curStat.hpSum);
@@ -152,7 +151,7 @@ class EnvSlot {
     }
 
     if (res.newlyVisited > 0) {
-      reward += res.newlyVisited * 0.04;
+      reward += res.newlyVisited * 0.015;
     }
 
     const cleared = !!w.stageCleared;
