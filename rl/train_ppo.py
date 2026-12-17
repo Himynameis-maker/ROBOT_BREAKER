@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Robot Breaker ピュア版 Recurrent PPO (CNN + MLP + GRU256) 学習スクリプト
+Robot Breaker ピュア版 Recurrent PPO (中心視野Fovea CNN + GRU256) 学習スクリプト
 既存ステージ率連動カリキュラム / 詳細診断レポート / 停止時安全保存 / 重みJSON出力対応
 """
 
@@ -19,12 +19,14 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.optim as optim
 from torch.distributions.categorical import Categorical
 
 GRID_CHANNELS = 23
 MAX_ROWS = 10
 MAX_COLS = 24
+CENTER_COL = 12
 SCALAR_DIM = 30
 NUM_ACTIONS = 6
 GRU_HIDDEN = 256
@@ -41,11 +43,13 @@ class ActorCriticGRU(nn.Module):
     def __init__(self):
         super().__init__()
         self.conv1 = layer_init(nn.Conv2d(GRID_CHANNELS, 32, kernel_size=3, stride=1, padding=1))
-        self.conv2 = layer_init(nn.Conv2d(32, 48, kernel_size=3, stride=2, padding=1))
-        self.conv3 = layer_init(nn.Conv2d(48, 64, kernel_size=3, stride=2, padding=1))
-        self.fc_grid = layer_init(nn.Linear(64 * 3 * 6, 192))
+        self.conv2 = layer_init(nn.Conv2d(32, 48, kernel_size=3, stride=1, padding=1))
+        self.conv3 = layer_init(nn.Conv2d(48, 32, kernel_size=3, stride=2, padding=1))
+
+        self.fc_global = layer_init(nn.Linear(32 * 5 * 12, 128))
+        self.fc_center = layer_init(nn.Linear(48 * 3 * 5, 96))
         self.fc_scalar = layer_init(nn.Linear(SCALAR_DIM, 64))
-        self.fc_fuse = layer_init(nn.Linear(256, 256))
+        self.fc_fuse = layer_init(nn.Linear(288, 256))
 
         self.gru = nn.GRU(256, GRU_HIDDEN)
         for name, param in self.gru.named_parameters():
@@ -57,14 +61,27 @@ class ActorCriticGRU(nn.Module):
         self.actor = layer_init(nn.Linear(GRU_HIDDEN, NUM_ACTIONS), std=0.01)
         self.critic = layer_init(nn.Linear(GRU_HIDDEN, 1), std=1.0)
 
+    def extract_center_fovea(self, c2, grid):
+        # ch16 の CENTER_COL から現在のプレイヤー行を特定し、縮小前の高解像度特徴から周囲 3x5 マスを切り出す
+        p_rows = torch.argmax(grid[:, 16, :, CENTER_COL], dim=1)
+        c2_pad = F.pad(c2, (0, 0, 1, 1))
+        c2_col = c2_pad[:, :, :, CENTER_COL - 2 : CENTER_COL + 3]
+        row_idx = p_rows.unsqueeze(1) + torch.arange(3, device=c2.device).unsqueeze(0)
+        batch_idx = torch.arange(c2.shape[0], device=c2.device).unsqueeze(1)
+        fovea = c2_col.permute(0, 2, 1, 3)[batch_idx, row_idx]
+        return fovea.permute(0, 2, 1, 3).reshape(c2.shape[0], -1)
+
     def encode_features(self, grid, scalar):
-        x = torch.relu(self.conv1(grid))
-        x = torch.relu(self.conv2(x))
-        x = torch.relu(self.conv3(x))
-        x = x.reshape(x.shape[0], -1)
-        g_feat = torch.relu(self.fc_grid(x))
-        s_feat = torch.relu(self.fc_scalar(scalar))
-        cat = torch.cat([g_feat, s_feat], dim=-1)
+        c1 = torch.relu(self.conv1(grid))
+        c2 = torch.relu(self.conv2(c1))
+        c3 = torch.relu(self.conv3(c2))
+
+        global_feat = torch.relu(self.fc_global(c3.reshape(c3.shape[0], -1)))
+        fovea = self.extract_center_fovea(c2, grid)
+        center_feat = torch.relu(self.fc_center(fovea))
+        scalar_feat = torch.relu(self.fc_scalar(scalar))
+
+        cat = torch.cat([global_feat, center_feat, scalar_feat], dim=-1)
         return torch.relu(self.fc_fuse(cat))
 
     def get_states(self, grid, scalar, gru_state, done):
@@ -104,7 +121,7 @@ class ActorCriticGRU(nn.Module):
             return [float(v) for v in arr]
 
         return {
-            "format": "robot-breaker-ppo-pure-v2",
+            "format": "robot-breaker-ppo-pure-v3",
             "arch": {
                 "grid_channels": GRID_CHANNELS,
                 "max_rows": MAX_ROWS,
@@ -112,6 +129,7 @@ class ActorCriticGRU(nn.Module):
                 "scalar_dim": SCALAR_DIM,
                 "num_actions": NUM_ACTIONS,
                 "gru_hidden": GRU_HIDDEN,
+                "fovea": True,
             },
             "weights": {
                 "conv1_w": to_list(self.conv1.weight),
@@ -120,8 +138,10 @@ class ActorCriticGRU(nn.Module):
                 "conv2_b": to_list(self.conv2.bias),
                 "conv3_w": to_list(self.conv3.weight),
                 "conv3_b": to_list(self.conv3.bias),
-                "fc_grid_w": to_list(self.fc_grid.weight),
-                "fc_grid_b": to_list(self.fc_grid.bias),
+                "fc_global_w": to_list(self.fc_global.weight),
+                "fc_global_b": to_list(self.fc_global.bias),
+                "fc_center_w": to_list(self.fc_center.weight),
+                "fc_center_b": to_list(self.fc_center.bias),
                 "fc_scalar_w": to_list(self.fc_scalar.weight),
                 "fc_scalar_b": to_list(self.fc_scalar.bias),
                 "fc_fuse_w": to_list(self.fc_fuse.weight),
@@ -137,7 +157,7 @@ class ActorCriticGRU(nn.Module):
 
 
 class VecNodeEnv:
-    def __init__(self, worker_js, num_workers=4, envs_per_worker=4, seed=42, curriculum=0.0, max_steps=320):
+    def __init__(self, worker_js, num_workers=2, envs_per_worker=24, seed=42, curriculum=0.0, max_steps=320):
         self.num_workers = num_workers
         self.envs_per_worker = envs_per_worker
         self.num_envs = num_workers * envs_per_worker
@@ -246,6 +266,8 @@ class VecNodeEnv:
 def verify_js_parity(agent, repo_root):
     rng = np.random.default_rng(123)
     grid_np = rng.uniform(0, 1, size=(1, GRID_CHANNELS, MAX_ROWS, MAX_COLS)).astype(np.float32)
+    grid_np[0, 16, :, :] = 0.0
+    grid_np[0, 16, 4, CENTER_COL] = 1.0
     scalar_np = rng.uniform(-1, 1, size=(1, SCALAR_DIM)).astype(np.float32)
     device = next(agent.parameters()).device
 
@@ -291,8 +313,8 @@ def verify_js_parity(agent, repo_root):
 def detect_default_save_dir(repo_root):
     drive_root = Path("/content/drive/MyDrive")
     if drive_root.exists():
-        return drive_root / "robot_breaker_rl_v2"
-    return repo_root / "rl" / "checkpoints_v2"
+        return drive_root / "robot_breaker_rl_v3"
+    return repo_root / "rl" / "checkpoints_v3"
 
 
 def save_weights_json(agent, out_path, meta=None):
@@ -366,21 +388,21 @@ def format_diag_report(diag_buf, stage_hist):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Robot Breaker Pure Recurrent PPO Trainer")
+    parser = argparse.ArgumentParser(description="Robot Breaker Pure Recurrent PPO (Fovea) Trainer")
     parser.add_argument("--total-timesteps", type=int, default=12_000_000)
-    parser.add_argument("--num-workers", type=int, default=4)
-    parser.add_argument("--envs-per-worker", type=int, default=4)
-    parser.add_argument("--num-steps", type=int, default=128)
+    parser.add_argument("--num-workers", type=int, default=2)
+    parser.add_argument("--envs-per-worker", type=int, default=24)
+    parser.add_argument("--num-steps", type=int, default=64)
     parser.add_argument("--chunk-len", type=int, default=64)
-    parser.add_argument("--num-minibatches", type=int, default=4)
+    parser.add_argument("--num-minibatches", type=int, default=6)
     parser.add_argument("--update-epochs", type=int, default=4)
     parser.add_argument("--max-ep-steps", type=int, default=1500)
     parser.add_argument("--lr", type=float, default=2.5e-4)
     parser.add_argument("--gamma", type=float, default=0.996)
     parser.add_argument("--gae-lambda", type=float, default=0.96)
     parser.add_argument("--clip-coef", type=float, default=0.2)
-    parser.add_argument("--ent-coef-start", type=float, default=0.015)
-    parser.add_argument("--ent-coef-end", type=float, default=0.006)
+    parser.add_argument("--ent-coef-start", type=float, default=0.025)
+    parser.add_argument("--ent-coef-end", type=float, default=0.007)
     parser.add_argument("--vf-coef", type=float, default=0.5)
     parser.add_argument("--max-grad-norm", type=float, default=0.5)
     parser.add_argument("--save-dir", type=str, default="")
@@ -391,6 +413,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
+    eff_chunk_len = min(args.chunk_len, args.num_steps)
     repo_root = Path(__file__).resolve().parent.parent
     save_dir = Path(args.save_dir) if args.save_dir else detect_default_save_dir(repo_root)
     save_dir.mkdir(parents=True, exist_ok=True)
@@ -450,7 +473,7 @@ def main():
                 recent_returns.append(v)
             print(f"[Resume] 続きから再開: step={global_step:,}, update={update_idx}, curriculum={curriculum:.3f}")
     else:
-        print("[Start] ピュア版 (GRU256) の新規学習を開始します")
+        print("[Start] ピュア版・中心視野Fovea (GRU256) の新規学習を開始します")
 
     verify_js_parity(agent, repo_root)
 
@@ -461,8 +484,8 @@ def main():
         return
 
     num_envs = args.num_workers * args.envs_per_worker
-    assert args.num_steps % args.chunk_len == 0
-    chunks_per_env = args.num_steps // args.chunk_len
+    assert args.num_steps % eff_chunk_len == 0
+    chunks_per_env = args.num_steps // eff_chunk_len
     total_chunks = num_envs * chunks_per_env
     assert total_chunks % args.num_minibatches == 0
     chunks_per_mb = total_chunks // args.num_minibatches
@@ -552,6 +575,8 @@ def main():
             cur_lr = args.lr * max(0.35, 1.0 - 0.65 * frac)
             optimizer.param_groups[0]["lr"] = cur_lr
             cur_ent = args.ent_coef_start + (args.ent_coef_end - args.ent_coef_start) * frac
+            if curriculum < 0.15:
+                cur_ent = max(cur_ent, 0.020)
 
             for step in range(args.num_steps):
                 global_step += num_envs
@@ -607,9 +632,9 @@ def main():
                 b_returns = b_advantages + b_values
 
             def to_chunks(tensor, extra_shape=()):
-                t = tensor.reshape(chunks_per_env, args.chunk_len, num_envs, *extra_shape)
+                t = tensor.reshape(chunks_per_env, eff_chunk_len, num_envs, *extra_shape)
                 t = t.permute(0, 2, 1, *range(3, t.ndim))
-                return t.reshape(total_chunks, args.chunk_len, *extra_shape)
+                return t.reshape(total_chunks, eff_chunk_len, *extra_shape)
 
             c_grids = to_chunks(b_grids, (GRID_CHANNELS, MAX_ROWS, MAX_COLS))
             c_scalars = to_chunks(b_scalars, (SCALAR_DIM,))
@@ -619,7 +644,7 @@ def main():
             c_returns = to_chunks(b_returns)
             c_values = to_chunks(b_values)
             c_dones = to_chunks(b_dones)
-            c_init_h = b_hiddens.reshape(chunks_per_env, args.chunk_len, num_envs, GRU_HIDDEN)[:, 0].reshape(
+            c_init_h = b_hiddens.reshape(chunks_per_env, eff_chunk_len, num_envs, GRU_HIDDEN)[:, 0].reshape(
                 total_chunks, GRU_HIDDEN
             )
 
@@ -681,7 +706,6 @@ def main():
             mean_ret = float(np.mean(recent_returns)) if len(recent_returns) > 0 else 0.0
             mean_ep_len = float(np.mean(recent_steps)) if len(recent_steps) > 0 else 0.0
 
-            # 既存ステージクリア率も必須関門にした実力連動カリキュラム判定
             prev_curr = curriculum
             if curriculum < 0.15:
                 if len(win_all) >= 40:
