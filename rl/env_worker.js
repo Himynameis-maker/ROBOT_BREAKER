@@ -17,19 +17,11 @@ function calcTargetHP(world) {
   const addTile = (t) => {
     if (!isClearTargetTile(t)) return;
     targetCount += 1;
-    if (t === TILE.BREAK_LADDER) {
-      hpSum += 1;
-    } else {
-      hpSum += (t & 0x07);
-    }
+    hpSum += (t === TILE.BREAK_LADDER) ? 1 : (t & 0x07);
   };
 
-  for (let i = 0; i < world.tiles.length; i++) {
-    addTile(world.tiles[i]);
-  }
-  for (let i = 0; i < world.fallingPillars.length; i++) {
-    addTile(world.fallingPillars[i].payloadTile);
-  }
+  for (let i = 0; i < world.tiles.length; i++) addTile(world.tiles[i]);
+  for (let i = 0; i < world.fallingPillars.length; i++) addTile(world.fallingPillars[i].payloadTile);
   return { hpSum, targetCount };
 }
 
@@ -37,17 +29,22 @@ class EnvSlot {
   constructor(sampler, maxSteps) {
     this.sampler = sampler;
     this.maxSteps = maxSteps;
-    this.tracker = new AI.VisitTracker(8, 16);
+    this.tracker = new AI.RewardVisitTracker(8, 16);
     this.world = null;
     this.stageName = "";
+    this.isReal = false;
+    this.category = "intro";
     this.stepCount = 0;
     this.epReturn = 0;
+    this.lastAction = 0;
     this.prevHP = 0;
     this.prevTargets = 0;
     this.prevKeys = 0;
     this.prevShoes = false;
     this.prevUsefulPillarCount = 0;
     this.enemyKnockdownRewards = 0;
+    this.actionCounts = [0, 0, 0, 0, 0, 0];
+    this.wasteHammerCount = 0;
     this.reset();
   }
 
@@ -55,9 +52,8 @@ class EnvSlot {
     let cnt = 0;
     for (let r = 1; r < world.rows; r++) {
       for (let c = 0; c < world.cols; c++) {
-        if (world.getTile(r, c) === TILE.PILLAR) {
-          const above = world.getTile(r - 1, c);
-          if (above !== TILE.EMPTY) cnt += 1;
+        if (world.getTile(r, c) === TILE.PILLAR && world.getTile(r - 1, c) !== TILE.EMPTY) {
+          cnt += 1;
         }
       }
     }
@@ -68,6 +64,9 @@ class EnvSlot {
     const sampled = this.sampler.sample();
     const cfg = sampled.cfg;
     this.stageName = sampled.name;
+    this.isReal = !!sampled.isReal;
+    this.category = sampled.category || (this.isReal ? "real" : "basic");
+
     this.world = new GameWorld({
       stageNumber: cfg.stageNumber || 1,
       cols: cfg.cols,
@@ -88,6 +87,9 @@ class EnvSlot {
     this.tracker.mark(this.world.player.row, this.world.player.col);
     this.stepCount = 0;
     this.epReturn = 0;
+    this.lastAction = 0;
+    this.actionCounts = [0, 0, 0, 0, 0, 0];
+    this.wasteHammerCount = 0;
 
     const initStat = calcTargetHP(this.world);
     this.prevHP = initStat.hpSum;
@@ -97,21 +99,25 @@ class EnvSlot {
     this.prevUsefulPillarCount = this.countUsefulPillars(this.world);
     this.enemyKnockdownRewards = 0;
 
-    return AI.encodeObservation(this.world, this.tracker, 0);
+    return AI.encodeObservation(this.world, 0, 0);
   }
 
   step(actionIdx) {
+    const act = Math.max(0, Math.min(AI.NUM_ACTIONS - 1, actionIdx | 0));
     const w = this.world;
     const prevEnemyInactive = (w.enemies || []).map(e =>
       e.state === 4 || e.state === 10 || e.isBack
     );
 
-    const res = AI.stepWorldActionBatch(w, actionIdx, this.tracker, AI.MAX_FRAME_SKIP);
+    const res = AI.stepWorldActionBatch(w, act, this.tracker, AI.MAX_FRAME_SKIP);
     this.stepCount += 1;
+    this.lastAction = act;
+    this.actionCounts[act] += 1;
+    if (res.wastedHammer) this.wasteHammerCount += 1;
 
-    let reward = -0.005; // 停滞を防ぐ微小時間コスト
+    // 進んだ実フレーム数に応じた自然な時間経過コスト（硬直21Fなら約5倍の時間消費が反映される）
+    let reward = -0.005 * (res.frames / AI.MAX_FRAME_SKIP);
 
-    // 1. 壁・壊せるハシゴの進捗報酬（単調減少ベースで稼ぎループ防止）
     const curStat = calcTargetHP(w);
     const hpDrop = Math.max(0, this.prevHP - curStat.hpSum);
     const tgtDrop = Math.max(0, this.prevTargets - curStat.targetCount);
@@ -119,7 +125,6 @@ class EnvSlot {
     this.prevHP = curStat.hpSum;
     this.prevTargets = curStat.targetCount;
 
-    // 2. 鍵・空飛ぶシューズ取得報酬
     if (w.collectedKeys > this.prevKeys) {
       reward += (w.collectedKeys - this.prevKeys) * 1.2;
       this.prevKeys = w.collectedKeys;
@@ -129,14 +134,12 @@ class EnvSlot {
       this.prevShoes = true;
     }
 
-    // 3. 上に何か載っていた鉄柱を落とした時の単発報酬
     const curUsefulPillars = this.countUsefulPillars(w);
     if (curUsefulPillars < this.prevUsefulPillarCount) {
       reward += Math.min(2, this.prevUsefulPillarCount - curUsefulPillars) * 0.35;
       this.prevUsefulPillarCount = curUsefulPillars;
     }
 
-    // 4. 敵をダウン／裏送りしたときの小報酬（1エピソード最大4回分まででハック防止）
     if (w.enemies && this.enemyKnockdownRewards < 4) {
       for (let i = 0; i < w.enemies.length; i++) {
         const nowIn = w.enemies[i].state === 4 || w.enemies[i].state === 10 || w.enemies[i].isBack;
@@ -148,7 +151,6 @@ class EnvSlot {
       }
     }
 
-    // 5. 未踏破マス開拓ボーナス（State 10 被弾跳ね落下での移動にもペナルティ無しで促す）
     if (res.newlyVisited > 0) {
       reward += res.newlyVisited * 0.04;
     }
@@ -158,13 +160,18 @@ class EnvSlot {
     const truncated = !cleared && !failed && (this.stepCount >= this.maxSteps);
     const done = cleared || failed || truncated;
 
+    let failReason = "clear";
     if (cleared) {
       const speedBonus = 5.0 * Math.max(0, 1.0 - this.stepCount / this.maxSteps);
       reward += 20.0 + speedBonus;
     } else if (failed) {
       reward -= 12.0;
+      if (w.tryAgainActive || w.player.state === 16) failReason = "trapped";
+      else if (w.playerHitOrb) failReason = "dead_orb";
+      else failReason = "dead_enemy";
     } else if (truncated) {
       reward -= 2.0;
+      failReason = "timeout";
     }
 
     this.epReturn += reward;
@@ -174,16 +181,19 @@ class EnvSlot {
     if (done) {
       info = {
         stageName: this.stageName,
+        isReal: this.isReal,
+        category: this.category,
         cleared,
-        failed,
-        truncated,
+        failReason,
         steps: this.stepCount,
         epReturn: Number(this.epReturn.toFixed(3)),
-        remainTargets: curStat.targetCount
+        remainTargets: curStat.targetCount,
+        actionCounts: this.actionCounts.slice(),
+        wasteHammerCount: this.wasteHammerCount
       };
       nextObs = this.reset();
     } else {
-      nextObs = AI.encodeObservation(w, this.tracker, this.stepCount / this.maxSteps);
+      nextObs = AI.encodeObservation(w, this.stepCount / this.maxSteps, this.lastAction);
     }
 
     return {
@@ -234,7 +244,7 @@ rl.on("line", (line) => {
 
   if (msg.cmd === "init") {
     const numEnvs = Math.max(1, msg.numEnvs | 0);
-    const maxSteps = Math.max(100, msg.maxSteps | 0 || 1500);
+    const maxSteps = Math.max(100, msg.maxSteps | 0 || 320);
     sampler = new CurriculumStageSampler(msg.seed || 42);
     sampler.setCurriculumLevel(msg.curriculum || 0.0);
     envs = [];
@@ -242,7 +252,7 @@ rl.on("line", (line) => {
     for (let i = 0; i < numEnvs; i++) {
       const slot = new EnvSlot(sampler, maxSteps);
       envs.push(slot);
-      obsList.push(AI.encodeObservation(slot.world, slot.tracker, 0));
+      obsList.push(AI.encodeObservation(slot.world, 0, 0));
     }
     const packed = packBatchObservations(obsList);
     process.stdout.write(JSON.stringify({
@@ -257,14 +267,10 @@ rl.on("line", (line) => {
   }
 
   if (msg.cmd === "set_curriculum") {
-    if (sampler) {
-      sampler.setCurriculumLevel(msg.curriculum || 0.0);
-    }
+    if (sampler) sampler.setCurriculumLevel(msg.curriculum || 0.0);
     if (msg.maxSteps && envs.length > 0) {
       const ms = Math.max(100, msg.maxSteps | 0);
-      for (let i = 0; i < envs.length; i++) {
-        envs[i].maxSteps = ms;
-      }
+      for (let i = 0; i < envs.length; i++) envs[i].maxSteps = ms;
     }
     process.stdout.write(JSON.stringify({ ok: true }) + "\n");
     return;
