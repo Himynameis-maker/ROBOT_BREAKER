@@ -20,18 +20,17 @@
     isPillarCrumblingTile,
     isDoorOpeningTile,
     isSameLadderType,
-    isHoleTile,
     isFallHoleTile,
-    isSolidDrum,
     isEdgeSafeCol
   } = G;
 
   const MAX_ROWS = 10;
   const MAX_COLS = 24;
   const CENTER_COL = 12;
-  const GRID_CHANNELS = 26;
-  const SCALAR_DIM = 42;
+  const GRID_CHANNELS = 23;
+  const SCALAR_DIM = 30;
   const NUM_ACTIONS = 6; // 0:NOOP, 1:RIGHT, 2:LEFT, 3:DOWN, 4:UP, 5:HAMMER
+  const GRU_HIDDEN = 256;
   const MAX_FRAME_SKIP = 4;
   const HARD_MAX_SUBFRAMES = 96;
 
@@ -47,7 +46,8 @@
     return st === 3 || st === 4 || st === 5 || st === 8 || st === 9 || st === 10 || st === 11;
   }
 
-  class VisitTracker {
+  // 報酬計算用の「1エピソード初回踏破」記録のみ（AIの目には渡さない）
+  class RewardVisitTracker {
     constructor(rows = 8, cols = 16) {
       this.reset(rows, cols);
     }
@@ -56,8 +56,6 @@
       this.rows = rows || 8;
       this.cols = cols || 16;
       this.counts = new Uint16Array(this.rows * this.cols);
-      this.obsHeat = new Float32Array(this.rows * this.cols);
-      this.totalVisited = 0;
     }
 
     mark(row, col) {
@@ -65,56 +63,12 @@
       const wc = ((col % this.cols) + this.cols) % this.cols;
       const idx = row * this.cols + wc;
       const prev = this.counts[idx];
-      if (prev < 65535) {
-        this.counts[idx] = prev + 1;
-      }
-      this.obsHeat[idx] = Math.min(1.0, this.obsHeat[idx] + 0.35);
-      if (prev === 0) {
-        this.totalVisited += 1;
-        return true;
-      }
-      return false;
-    }
-
-    // 目標達成（壁破壊完了・鍵・靴・鉄柱落下）時にAIの目用メモリを少し薄めて引き返しやすくする
-    decayObs(factor = 0.45) {
-      for (let i = 0; i < this.obsHeat.length; i++) {
-        this.obsHeat[i] *= factor;
-      }
-    }
-
-    getNorm(row, col) {
-      if (row < 0 || row >= this.rows) return 0;
-      const wc = ((col % this.cols) + this.cols) % this.cols;
-      return this.obsHeat[row * this.cols + wc];
+      if (prev < 65535) this.counts[idx] = prev + 1;
+      return prev === 0;
     }
   }
 
-  function isContinuousLadderSegmentAt(world, row, col) {
-    if (row < 0 || row >= world.rows - 1) return false;
-    const t = world.getTile(row, col);
-    const b = world.getTile(row + 1, col);
-    if (isSameLadderType(t, b)) return true;
-    if (t === TILE.BREAK_LADDER && isCrumblingLadderTile(b)) return true;
-    if (isCrumblingLadderTile(t) && typeof world.hasCrumblingBelowSame === "function" && world.hasCrumblingBelowSame(row, col)) {
-      return true;
-    }
-    return false;
-  }
-
-  function canWalkHorizFromPlayerCell(world, p, dirBit) {
-    const targetCol = world.wrapCol(p.col + (dirBit === RIGHT ? 1 : -1));
-    const t = world.getTile(p.row, targetCol);
-    if (p.flag & 2) {
-      if (isLadderTile(t)) {
-        return p.row < world.rows - 1 && isSameLadderType(t, world.getTile(p.row + 1, targetCol));
-      }
-      return isHoleTile(t);
-    }
-    return !isSolidDrum(t);
-  }
-
-  function encodeObservation(world, tracker, stepRatio = 0) {
+  function encodeObservation(world, stepRatio = 0, lastAction = 0) {
     const grid = new Float32Array(GRID_CHANNELS * MAX_ROWS * MAX_COLS);
     const scalar = new Float32Array(SCALAR_DIM);
 
@@ -150,9 +104,7 @@
     if (world.timedBombs && world.timedBombs.length > 0) {
       for (let i = 0; i < world.timedBombs.length; i++) {
         const tb = world.timedBombs[i];
-        if (!tb.falling) {
-          timedBombMap.set(tb.row * cols + tb.col, tb);
-        }
+        if (!tb.falling) timedBombMap.set(tb.row * cols + tb.col, tb);
       }
     }
 
@@ -164,13 +116,11 @@
         const c = world.wrapCol(ex.col);
         let danger = 0;
         if (ex.kind === "bomb") {
-          if (ex.indiscriminate || !ex.byPlayer || ex.age >= 17) {
-            danger = 1.0;
-          } else {
-            danger = 0.35;
-          }
+          danger = (ex.indiscriminate || !ex.byPlayer || ex.age >= 21) ? 1.0 : 0.45;
         } else if (ex.kind === "wall" && !ex.byPlayer && ex.age < COLLAPSE_HIT_FRAMES) {
           danger = 0.9;
+        } else if (ex.kind === "spark") {
+          danger = 0.25;
         }
         const idx = ex.row * cols + c;
         if (danger > hazardMap[idx]) hazardMap[idx] = danger;
@@ -186,19 +136,7 @@
       });
     }
 
-    let remainTargets = 0;
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
-        if (isClearTargetTile(world.getTile(r, c))) remainTargets += 1;
-      }
-    }
-    if (world.fallingPillars && world.fallingPillars.length > 0) {
-      for (let i = 0; i < world.fallingPillars.length; i++) {
-        if (isClearTargetTile(world.fallingPillars[i].payloadTile)) remainTargets += 1;
-      }
-    }
-
-    // グリッド層 0..16, 22 のエンコード
+    // グリッド層 0..15（画面そのままの地形・オブジェクト・エフェクト）
     for (let r = 0; r < rows; r++) {
       const isBottom = r === rows - 1;
       for (let xIdx = 0; xIdx < MAX_COLS; xIdx++) {
@@ -225,166 +163,103 @@
           putGrid(7, r, xIdx, (t & 0x07) * 0.2);
         }
 
-        if (isClearTargetTile(t)) putGrid(8, r, xIdx, 1.0);
+        // 壁の残り見た目（ヒビ具合）
+        if (t === TILE.WALL_3) putGrid(8, r, xIdx, 1.0);
+        else if (t === TILE.WALL_2 || t === 0xa2) putGrid(8, r, xIdx, 2 / 3);
+        else if (t === TILE.WALL_1 || t === 0x91 || t === 0xa1) putGrid(8, r, xIdx, 1 / 3);
 
-        if (t === TILE.WALL_3) putGrid(9, r, xIdx, 1.0);
-        else if (t === TILE.WALL_2 || t === 0xa2) putGrid(9, r, xIdx, 2 / 3);
-        else if (t === TILE.WALL_1 || t === 0x91 || t === 0xa1 || t === TILE.BREAK_LADDER) putGrid(9, r, xIdx, 1 / 3);
-
-        if (t === TILE.BOMB) putGrid(10, r, xIdx, 1.0);
+        if (t === TILE.BOMB) putGrid(9, r, xIdx, 1.0);
 
         if (t === TILE.TIMED_BOMB) {
           const tb = timedBombMap.get(r * cols + c);
           const urgency = tb ? (0.3 + 0.7 * (1.0 - tb.remainFrames / Math.max(1, tb.totalFrames))) : 0.5;
-          putGrid(11, r, xIdx, urgency);
+          putGrid(10, r, xIdx, urgency);
         }
 
         if (t === TILE.PILLAR) {
-          putGrid(12, r, xIdx, 1.0);
+          putGrid(11, r, xIdx, 1.0);
         } else if (isPillarCrumblingTile(t) || t === TILE.HOLE_FALLING) {
-          putGrid(12, r, xIdx, 0.5);
+          putGrid(11, r, xIdx, 0.5);
         }
 
         if (t === TILE.DOOR) {
-          putGrid(13, r, xIdx, 1.0);
+          putGrid(12, r, xIdx, 1.0);
         } else if (isDoorOpeningTile(t)) {
-          putGrid(13, r, xIdx, 0.8);
-          if ((t & 0x08) !== 0) putGrid(16, r, xIdx, 0.85);
+          putGrid(12, r, xIdx, 0.8);
+          if ((t & 0x08) !== 0) maxGrid(15, r, xIdx, 0.85);
         } else if (t === TILE.DOOR_OPEN || t === TILE.DOOR_CLOSING_1 || t === TILE.DOOR_CLOSING_2) {
-          putGrid(13, r, xIdx, 0.4);
+          putGrid(12, r, xIdx, 0.4);
         }
 
-        if (t === TILE.KEY) putGrid(14, r, xIdx, 1.0);
+        if (t === TILE.KEY) putGrid(13, r, xIdx, 1.0);
 
         if (t === TILE.SHOE_POD) {
           const podVal = world.shoePodState === "open" ? 1.0 : (world.shoePodState === "opening" ? 0.6 : 0.3);
-          putGrid(15, r, xIdx, podVal);
+          putGrid(14, r, xIdx, podVal);
         }
 
         const hz = hazardMap[r * cols + c];
-        if (hz > 0) maxGrid(16, r, xIdx, hz);
+        if (hz > 0) maxGrid(15, r, xIdx, hz);
 
         if (isCrumblingLadderTile(t)) {
           const info = world.getCrumblingInfo(r, c);
           const stage = info ? info.stage : (t & 0x07);
           const byPl = info ? !!info.byPlayer : true;
-          if (!byPl && stage >= 2) maxGrid(16, r, xIdx, 0.85);
-          else if (stage <= 2 && r < rows - 1 && isCrumblingLadderTile(world.getTile(r + 1, c))) maxGrid(16, r, xIdx, 0.9);
+          if (!byPl && stage >= 2) maxGrid(15, r, xIdx, 0.85);
+          else if (stage <= 2 && r < rows - 1 && isCrumblingLadderTile(world.getTile(r + 1, c))) maxGrid(15, r, xIdx, 0.9);
         }
-
-        if (tracker) putGrid(22, r, xIdx, tracker.getNorm(r, c));
       }
     }
 
-    // ch17: プレイヤー位置
+    // ch16: プレイヤー位置
     if (pRow >= 0 && pRow < rows) {
-      putGrid(17, pRow, CENTER_COL, 1.0);
+      putGrid(16, pRow, CENTER_COL, 1.0);
     }
 
-    // ch18: ハンター位置
-    let hunterDisabled = 0.0;
+    // ch17: ハンター位置
     if (world.hunter) {
       const h = world.hunter;
       const hx = colToGridX(h.col);
       const isDisabled = h.state === 10 || h.state === 11 || h.state === 15 || h.state === 16;
-      hunterDisabled = isDisabled ? 1.0 : 0.0;
       if (hx >= 0 && h.row >= 0 && h.row < rows) {
-        putGrid(18, h.row, hx, isDisabled ? 0.35 : 1.0);
+        putGrid(17, h.row, hx, isDisabled ? 0.35 : 1.0);
       }
     }
 
-    // ch19: 表ザコ敵, ch20: 裏ザコ敵, ch23: 右向き表敵軌道, ch24: 左向き表敵軌道
-    let enemyDangerImmediate = 0.0;
+    // ch18/19: 表ザコ敵（顔の向き別＋見た目種別）・ch20: 裏ザコ敵
     if (world.enemies && world.enemies.length > 0) {
-      const halfCols = cols / 2;
       for (let i = 0; i < world.enemies.length; i++) {
         const e = world.enemies[i];
         const ex = colToGridX(e.col);
+        if (ex < 0) continue;
         const er = Math.max(0, Math.min(rows - 1, e.row));
         const inactive = e.state === 4 || e.state === 10 || e.state === 13 || e.state === 15 || e.state === 16;
 
         if (e.isBack) {
-          if (ex >= 0) maxGrid(20, er, ex, inactive ? 0.4 : 1.0);
-          continue;
-        }
-
-        if (ex >= 0) maxGrid(19, er, ex, inactive ? 0.25 : 1.0);
-
-        if (!inactive && !world.allBackStop) {
-          const eFacing = (e.facing || e.dir) & (LEFT | RIGHT);
-          const isRight = eFacing === RIGHT;
-          const stepCol = isRight ? 1 : -1;
-          const trailCh = isRight ? 23 : 24;
-
-          let mask = e.speedMask != null ? e.speedMask : 0x25;
-          let ones = 0;
-          for (let b = 0; b < 8; b++) { ones += (mask & 1); mask >>>= 1; }
-          const spdWeight = 0.5 + 0.5 * (ones / 8.0); // 0.68..1.0
-
-          if (ex >= 0) maxGrid(trailCh, er, ex, spdWeight);
-          for (let ahead = 1; ahead <= 2; ahead++) {
-            const ac = world.wrapCol(e.col + stepCol * ahead);
-            if (isSolidDrum(world.getTile(er, ac))) break;
-            const ax = colToGridX(ac);
-            if (ax >= 0) {
-              maxGrid(trailCh, er, ax, spdWeight * (ahead === 1 ? 0.65 : 0.35));
-            }
-          }
-
-          // 同段3マス以内でプレイヤーに向かって近づいてきているか
-          if (er === pRow) {
-            let dx = e.col - pCol;
-            if (dx > halfCols) dx -= cols;
-            if (dx < -halfCols) dx += cols;
-            const approaching = (dx > 0 && !isRight) || (dx < 0 && isRight) || dx === 0;
-            if (approaching && Math.abs(dx) <= 3) {
-              enemyDangerImmediate = Math.max(enemyDangerImmediate, 1.0 - Math.abs(dx) * 0.25);
-            }
-          }
+          maxGrid(20, er, ex, inactive ? 0.3 : 1.0);
+        } else {
+          const isRight = ((e.facing || e.dir) & (LEFT | RIGHT)) === RIGHT;
+          let typeVal = 0.7;
+          if (e.enemyType === "droneFast") typeVal = 0.85;
+          else if (e.enemyType === "crawler") typeVal = 1.0;
+          maxGrid(isRight ? 18 : 19, er, ex, inactive ? 0.25 : typeVal);
         }
       }
     }
 
-    // ch21: 電磁球位置, ch25: 電磁球進行軌道
-    let orbSameRow = 0.0;
-    let orbRelX = 0.0;
+    // ch21/22: 電磁球（向き別・状態）
     if (world.orb && (world.orb.state === 1 || world.orb.state === 2)) {
       const ob = world.orb;
       const obCol = world.wrapCol(Math.floor(world.wrapX(ob.x + 8) / 16));
       const obRow = Math.max(0, Math.min(rows - 1, Math.floor((ob.baseY - 32) / 32)));
       const ox = colToGridX(obCol);
       if (ox >= 0) {
-        putGrid(21, obRow, ox, ob.state === 2 ? 1.0 : 0.5);
+        const isRight = ob.dir === RIGHT;
+        putGrid(isRight ? 21 : 22, obRow, ox, ob.state === 2 ? 1.0 : 0.5);
       }
-
-      const obStep = ob.dir === LEFT ? -1 : 1;
-      for (let ahead = 0; ahead <= 5; ahead++) {
-        const ac = obCol + obStep * ahead;
-        if (ac < 0 || ac >= cols) break;
-        const ax = colToGridX(ac);
-        if (ax >= 0) {
-          const w = ob.state === 2 ? Math.max(0.25, 1.0 - ahead * 0.14) : Math.max(0.15, 0.5 - ahead * 0.06);
-          maxGrid(25, obRow, ax, w);
-        }
-      }
-
-      if (obRow === pRow) {
-        orbSameRow = ob.state === 2 ? 1.0 : 0.5;
-        if (ob.state === 2) {
-          const dist = Math.abs(obCol - pCol);
-          if ((obCol < pCol && obStep > 0 || obCol > pCol && obStep < 0 || obCol === pCol) && dist <= 4) {
-            enemyDangerImmediate = 1.0;
-          }
-        }
-      }
-      const halfCols = cols / 2;
-      let dx = obCol - pCol;
-      if (dx > halfCols) dx -= cols;
-      if (dx < -halfCols) dx += cols;
-      orbRelX = Math.max(-1.0, Math.min(1.0, dx / 12.0));
     }
 
-    // スカラー特徴ベクトル (SCALAR_DIM = 42, 目標方角チートは完全撤廃)
+    // スカラー特徴ベクトル (SCALAR_DIM = 30, アシスト情報ゼロ)
     scalar[0] = (p.x & 0x0f) / 15.0;
     scalar[1] = (p.y & 0x1f) / 31.0;
     scalar[2] = p.facing === RIGHT ? 1.0 : -1.0;
@@ -399,49 +274,19 @@
       }
     }
     scalar[18] = (p.state === 15 || p.state === 16) ? 1.0 : 0.0;
-
     scalar[19] = (p.flag & 2) ? 1.0 : 0.0;
     scalar[20] = p.hasFlyingShoes ? 1.0 : 0.0;
     scalar[21] = (p.shoeHoverTimer || 0) / 18.0;
-    scalar[22] = (p.prom || 0) / 32.0;
+    scalar[22] = world.allBackStop ? 1.0 : 0.0;
+    scalar[23] = Math.max(0.0, Math.min(1.0, stepRatio));
 
-    const canExitLadderHoriz =
-      (p.state === 6 && p.prom < 10) ||
-      (p.state === 2 && (p.prom < 10 || (p.prom >= 31 && isContinuousLadderSegmentAt(world, pRow, pCol))));
-    scalar[23] = canExitLadderHoriz ? 1.0 : 0.0;
-
-    const curTile = world.getTile(pRow, pCol);
-    const inAlign = ((p.x + 6) & 0x0f) < 12 && !(p.flag & 2) && !isHoleTile(curTile);
-    const canUp = inAlign && pRow > 0 && isLadderTile(curTile) && curTile !== TILE.SAND_LADDER;
-    const belowTile = pRow < rows - 1 ? world.getTile(pRow + 1, pCol) : TILE.EMPTY;
-    const canDown = inAlign && pRow < rows - 1 && isLadderTile(belowTile) && belowTile !== TILE.SAND_LADDER;
-    scalar[24] = canUp ? 1.0 : 0.0;
-    scalar[25] = canDown ? 1.0 : 0.0;
-
-    const canHammerBase = p.state !== 4 && p.state !== 10 && p.state !== 11 && p.state !== 15 && p.state !== 16 && p.state !== 12;
-    const onContLadder = isLadderTile(curTile) && curTile !== TILE.SAND_LADDER && pRow < rows - 1 && isSameLadderType(curTile, belowTile);
-    scalar[26] = (canHammerBase && !onContLadder && isBreakableTile(curTile)) ? 1.0 : 0.0;
-    scalar[27] = isClearTargetTile(curTile) ? 1.0 : 0.0;
-    scalar[28] = curTile === TILE.PILLAR ? 1.0 : 0.0;
-    scalar[29] = curTile === TILE.BOMB ? 1.0 : 0.0;
-
-    scalar[30] = Math.min(1.0, remainTargets / 30.0);
-    scalar[31] = world.totalKeys > 0 ? Math.max(0.0, (world.totalKeys - world.collectedKeys) / world.totalKeys) : 0.0;
-    scalar[32] = world.shoePodState === "open" ? 1.0 : (world.shoePodState === "opening" ? 0.5 : (world.shoePodState === "closed" ? 0.2 : 0.0));
-    scalar[33] = world.allBackStop ? 1.0 : 0.0;
-    scalar[34] = world.hunter ? 1.0 : 0.0;
-    scalar[35] = hunterDisabled;
-    scalar[36] = canWalkHorizFromPlayerCell(world, p, RIGHT) ? 1.0 : 0.0;
-    scalar[37] = canWalkHorizFromPlayerCell(world, p, LEFT) ? 1.0 : 0.0;
-    scalar[38] = enemyDangerImmediate;
-    scalar[39] = orbSameRow;
-    scalar[40] = orbRelX;
-    scalar[41] = Math.max(0.0, Math.min(1.0, stepRatio));
+    const la = Math.max(0, Math.min(NUM_ACTIONS - 1, lastAction | 0));
+    scalar[24 + la] = 1.0;
 
     return { grid, scalar };
   }
 
-  // Semi-MDP ステップ実行：ハンマー硬直(21F)やスタン(19F)・落下等の操作不能状態中は行動を聞かず完了まで進める
+  // 操作不能硬直（ハンマー21F・スタン19F・落下等）中はまとめ進行する（Semi-MDP）
   function stepWorldActionBatch(world, actionIdx, tracker, maxSkip = MAX_FRAME_SKIP) {
     const act = Math.max(0, Math.min(NUM_ACTIONS - 1, actionIdx | 0));
     const p = world.player;
@@ -453,14 +298,11 @@
       const onContLadder = isLadderTile(curTile) && curTile !== TILE.SAND_LADDER &&
         p.row < world.rows - 1 && isSameLadderType(curTile, belowTile);
       const canHitHere = !isUncontrollableState(p.state) && p.state !== 12 && !onContLadder && isBreakableTile(curTile);
-      if (!canHitHere) {
-        wastedHammer = true;
-      }
+      if (!canHitHere) wastedHammer = true;
     }
 
     let frames = 0;
     let newlyVisited = 0;
-    let knockedDownCount = 0;
     let enteredUncontrollable = isUncontrollableState(p.state);
     let sawHammerReset = false;
     let hammerFired = false;
@@ -487,9 +329,6 @@
       world.step(bits);
       frames += 1;
 
-      if (prevState !== 10 && p.state === 10) {
-        knockedDownCount += 1;
-      }
       if (tracker && p.state !== 15 && p.state !== 16) {
         if (tracker.mark(p.row, p.col)) {
           newlyVisited += 1;
@@ -505,25 +344,15 @@
         continue;
       }
 
-      // 操作可能状態にいる/戻った
-      if (enteredUncontrollable) {
-        break; // ハンマー硬直・スタン・落下が終わった瞬間
-      }
-      if (prevState === 6 && p.state === 2 && p.prom >= 31) {
-        break; // 連続ハシゴ下り途中の床降り 1F 窓
-      }
-      if (act === 5 && hammerFired) {
-        break; // 連続ハシゴ上などでハンマー不発時は長居せず次へ
-      }
-      if (i + 1 >= maxSkip) {
-        break;
-      }
+      if (enteredUncontrollable) break;
+      if (prevState === 6 && p.state === 2 && p.prom >= 31) break;
+      if (act === 5 && hammerFired) break;
+      if (i + 1 >= maxSkip) break;
     }
 
     return {
       frames,
       newlyVisited,
-      knockedDownCount,
       wastedHammer,
       done: !!(world.stageCleared || world.playerDead || world.tryAgainActive || p.state === 16)
     };
@@ -625,7 +454,7 @@
   class ActorGRUNet {
     constructor(weightsJson) {
       this.loaded = false;
-      this.hidDim = 192;
+      this.hidDim = GRU_HIDDEN;
       this.h = new Float32Array(this.hidDim);
       this.w = null;
       if (weightsJson) this.load(weightsJson);
@@ -638,7 +467,7 @@
       }
       const src = obj.weights;
       const arch = obj.arch || {};
-      this.hidDim = arch.gru_hidden || 192;
+      this.hidDim = arch.gru_hidden || GRU_HIDDEN;
       this.w = {
         conv1_w: toF32(src.conv1_w), conv1_b: toF32(src.conv1_b),
         conv2_w: toF32(src.conv2_w), conv2_b: toF32(src.conv2_b),
@@ -667,15 +496,15 @@
       const c2 = conv2dRelu(c1.data, 32, c1.h, c1.w, w.conv2_w, w.conv2_b, 48, 3, 2, 1);
       const c3 = conv2dRelu(c2.data, 48, c2.h, c2.w, w.conv3_w, w.conv3_b, 64, 3, 2, 1);
 
-      const gridFeat = linear(c3.data, 64 * c3.h * c3.w, w.fc_grid_w, w.fc_grid_b, 128, true);
+      const gridFeat = linear(c3.data, 64 * c3.h * c3.w, w.fc_grid_w, w.fc_grid_b, 192, true);
       const scalarFeat = linear(scalar, SCALAR_DIM, w.fc_scalar_w, w.fc_scalar_b, 64, true);
 
-      const cat = new Float32Array(192);
+      const cat = new Float32Array(256);
       cat.set(gridFeat, 0);
-      cat.set(scalarFeat, 128);
+      cat.set(scalarFeat, 192);
 
-      const fused = linear(cat, 192, w.fc_fuse_w, w.fc_fuse_b, 192, true);
-      this.h = gruCellStep(fused, this.h, 192, this.hidDim, w.gru_w_ih, w.gru_w_hh, w.gru_b_ih, w.gru_b_hh);
+      const fused = linear(cat, 256, w.fc_fuse_w, w.fc_fuse_b, 256, true);
+      this.h = gruCellStep(fused, this.h, 256, this.hidDim, w.gru_w_ih, w.gru_w_hh, w.gru_b_ih, w.gru_b_hh);
       const logits = linear(this.h, this.hidDim, w.actor_w, w.actor_b, NUM_ACTIONS, false);
 
       const temp = options.temperature != null ? Math.max(0.05, options.temperature) : 1.0;
@@ -711,7 +540,6 @@
   class AIPlayerController {
     constructor(options = {}) {
       this.net = new ActorGRUNet(options.weights || null);
-      this.tracker = new VisitTracker(8, 16);
       this.enabled = false;
       this.greedy = options.greedy !== false;
       this.temperature = options.temperature != null ? options.temperature : 0.4;
@@ -723,7 +551,6 @@
       this._prevState = 0;
       this._sawHammerReset = false;
       this._hammerFired = false;
-      this._prevBreakables = 0;
       this._stepCount = 0;
       this.lastAction = 0;
     }
@@ -740,13 +567,6 @@
     resetEpisode(world) {
       this._boundWorld = world || null;
       this._lastWorldF = world ? world.f : -1;
-      if (world) {
-        this.tracker.reset(world.rows, world.cols);
-        this.tracker.mark(world.player.row, world.player.col);
-        this._prevBreakables = typeof world.countBreakables === "function" ? world.countBreakables() : 0;
-      } else {
-        this._prevBreakables = 0;
-      }
       this.net.resetHidden();
       this._pendingAction = 0;
       this._subFrame = 0;
@@ -770,19 +590,9 @@
       }
 
       const p = world.player;
-      const curBreak = typeof world.countBreakables === "function" ? world.countBreakables() : 0;
-      if (curBreak < this._prevBreakables) {
-        this.tracker.decayObs(0.45);
-        this._prevBreakables = curBreak;
-      }
-
-      // 操作不能硬直中は一切入力せず、復帰した瞬間に推論する（学習時 Semi-MDP と完全同期）
       if (isUncontrollableState(p.state)) {
-        if (p.state !== 15 && p.state !== 16) {
-          this.tracker.mark(p.row, p.col);
-        }
         this._prevState = p.state;
-        this._subFrame = MAX_FRAME_SKIP; // 復帰フレームで即推論させる
+        this._subFrame = MAX_FRAME_SKIP;
         this._lastWorldF = world.f;
         return 0;
       }
@@ -793,10 +603,7 @@
         (this._pendingAction === 5 && this._hammerFired);
 
       if (needDecision) {
-        if (p.state !== 15 && p.state !== 16) {
-          this.tracker.mark(p.row, p.col);
-        }
-        const obs = encodeObservation(world, this.tracker, this._stepCount / this.maxEpisodeSteps);
+        const obs = encodeObservation(world, this._stepCount / this.maxEpisodeSteps, this.lastAction);
         const res = this.net.forward(obs.grid, obs.scalar, {
           greedy: this.greedy,
           temperature: this.temperature
@@ -838,11 +645,12 @@
     GRID_CHANNELS,
     SCALAR_DIM,
     NUM_ACTIONS,
+    GRU_HIDDEN,
     MAX_FRAME_SKIP,
     ACTION_TO_BITS,
     ACTION_NAMES,
     isUncontrollableState,
-    VisitTracker,
+    RewardVisitTracker,
     encodeObservation,
     stepWorldActionBatch,
     ActorGRUNet,
